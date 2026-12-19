@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { formatVietnamTime, startPolling } from '../services/api';
 import axios from 'axios';
 import { Line } from 'react-chartjs-2';
 import {
@@ -100,17 +101,11 @@ function ElkPortHistoryChart({ refreshTrigger }) {
 
   useEffect(() => {
     isMountedRef.current = true;
-    loadHistoryAndTopology();
-
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        loadHistoryAndTopology();
-      }
-    }, 30000);
+    const stop = startPolling(loadHistoryAndTopology, 10000);
 
     return () => {
       isMountedRef.current = false;
-      clearInterval(timer);
+      stop();
     };
   }, [loadHistoryAndTopology, refreshKey, refreshTrigger]);
 
@@ -172,17 +167,7 @@ function ElkPortHistoryChart({ refreshTrigger }) {
     txValues.length > 0 ? txValues.reduce((a, b) => a + b, 0) / txValues.length : 0;
 
   const chartData = {
-    labels: selectedRows.map((row) =>
-      new Date(row.timestamp).toLocaleTimeString(
-        language === 'vi' ? 'vi-VN' : 'en-US',
-        {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false,
-        }
-      )
-    ),
+    labels: selectedRows.map((row) => formatVietnamTime(row.timestamp)),
     datasets: [
       {
         label: t('elkChart.rxMbps'),
@@ -438,9 +423,7 @@ function ElkPortHistoryChart({ refreshTrigger }) {
           <span className="panel-updated-time">
             {t('common.lastUpdated')}:{' '}
             <strong>
-              {lastLoaded.toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US', {
-                hour12: false,
-              })}
+              {formatVietnamTime(lastLoaded)}
             </strong>
           </span>
         )}

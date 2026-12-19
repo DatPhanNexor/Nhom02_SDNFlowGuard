@@ -713,6 +713,27 @@
   border: 1px solid #fde68a;
 }
 
+.mode-chip.mode-live,
+.mode-chip.mode-unknown {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.mode-chip.mode-live {
+  background-color: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+}
+
+.mode-chip.mode-unknown {
+  background-color: #e5e7eb;
+  color: #374151;
+  border: 1px solid #d1d5db;
+}
+
 .status-chip.status-staged {
   display: inline-block;
   padding: 2px 7px;
@@ -1033,6 +1054,18 @@
   background-color: #451a03;
   color: #fbbf24;
   border-color: #78350f;
+}
+
+[data-theme="dark"] .mode-chip.mode-live {
+  background-color: #052e16;
+  color: #86efac;
+  border-color: #166534;
+}
+
+[data-theme="dark"] .mode-chip.mode-unknown {
+  background-color: #374151;
+  color: #d1d5db;
+  border-color: #4b5563;
 }
 
 [data-theme="dark"] .status-chip.status-staged {

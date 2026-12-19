@@ -3,6 +3,7 @@ import axios from 'axios';
 import { API_BASE_URL } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
 import './DecisionLogs.css';
+import { actionStatus, formatVietnamTime, parseUtcTimestamp, startPolling } from '../services/api';
 
 function DecisionLogs() {
   const { t } = useLanguage();
@@ -11,21 +12,22 @@ function DecisionLogs() {
   const [actionTypeFilter, setActionTypeFilter] = useState('all');
   const [adminTypeFilter, setAdminTypeFilter] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
+  const [loadError, setLoadError] = useState(false);
 
   useEffect(() => {
-    axios
-      .get(`${API_BASE_URL}/api/get-actions`)
-      .then((response) => {
+    return startPolling(async (signal) => {
+      try {
+        const response = await axios.get(`${API_BASE_URL}/api/get-actions`, { timeout: 5000, signal });
+        if (signal.aborted) return;
         const items = Array.isArray(response.data?.data)
           ? response.data.data
           : [];
-        setLogs(items);
-        setFilteredLogs(items);
-      })
-      .catch(() => {
-        setLogs([]);
-        setFilteredLogs([]);
-      });
+        setLogs([...items].sort((a, b) => parseUtcTimestamp(b.timestamp) - parseUtcTimestamp(a.timestamp)));
+        setLoadError(false);
+      } catch (error) {
+        if (!signal.aborted) setLoadError(true);
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -35,7 +37,7 @@ function DecisionLogs() {
       filtered = filtered.filter((log) =>
         String(log.action_type || '')
           .toLowerCase()
-          .includes(actionTypeFilter)
+          .startsWith(actionTypeFilter)
       );
     }
 
@@ -77,7 +79,8 @@ function DecisionLogs() {
         <div className="decision-header">
           <div className="decision-header-left">
             <h2 className="decision-title">{t('decisionLogs.title')}</h2>
-            <p className="decision-subtitle">{t('decisionLogs.subtitle')}</p>
+            <p className="decision-subtitle">{t('decisionLogs.subtitle')} · UTC+7</p>
+            {loadError && <p role="alert">OFFLINE / STALE — Không tải được nhật ký mới; dữ liệu đang hiển thị là lần tải thành công gần nhất.</p>}
           </div>
           <div className="decision-header-badges">
             <span className="telemetry-badge">
@@ -142,6 +145,8 @@ function DecisionLogs() {
                 <option value="rate">{t('decisionLogs.rateAction')}</option>
                 <option value="redirect">{t('decisionLogs.redirectAction')}</option>
                 <option value="unblock">{t('decisionLogs.unblockAction')}</option>
+                <option value="rollback">Rollback</option>
+                <option value="observe">Observe</option>
               </select>
             </div>
 
@@ -234,7 +239,9 @@ function DecisionLogs() {
                   filteredLogs.map((log, index) => {
                     const actionLower = String(log.action_type || '').toLowerCase();
                     let actionChipClass = 'action-chip-default';
-                    if (actionLower.includes('block')) {
+                    if (actionLower.includes('unblock') || actionLower.includes('rollback')) {
+                      actionChipClass = 'action-chip-unblock';
+                    } else if (actionLower.includes('block')) {
                       actionChipClass = 'action-chip-block';
                     } else if (actionLower.includes('rate')) {
                       actionChipClass = 'action-chip-rate';
@@ -257,7 +264,7 @@ function DecisionLogs() {
 
                     return (
                       <tr key={index}>
-                        <td className="timestamp-cell">{log.timestamp}</td>
+                        <td className="timestamp-cell">{formatVietnamTime(log.timestamp)}</td>
                         <td>
                           <span className={`action-chip ${actionChipClass}`}>
                             {log.action_type}
@@ -289,7 +296,7 @@ function DecisionLogs() {
                               className="enforcement-subtext"
                               title={t('decisionLogs.enforcementTooltip')}
                             >
-                              {t('decisionLogs.enforcementDryRun')}
+                              {actionStatus(log)}
                             </span>
                           </div>
                         </td>

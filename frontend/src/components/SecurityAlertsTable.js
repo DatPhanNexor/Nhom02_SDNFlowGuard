@@ -1,24 +1,11 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { API_BASE_URL } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
+import { formatVietnamTime, startPolling } from '../services/api';
 
 const API_URL = `${API_BASE_URL}/api/elk/security-alerts`;
 
-function formatTime(value, language) {
-  if (!value) return '-';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-
-  return date.toLocaleString(language === 'vi' ? 'vi-VN' : 'en-US', {
-    timeZone: 'Asia/Ho_Chi_Minh',
-    hour12: false,
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
+const formatTime = formatVietnamTime;
 
 function formatNumber(value) {
   const number = Number(value);
@@ -37,11 +24,16 @@ function SecurityAlertsTable({ refreshTrigger }) {
   const [lastLoaded, setLastLoaded] = useState(null);
   const isMountedRef = useRef(true);
 
-  const loadAlerts = useCallback(async () => {
+  const loadAlerts = useCallback(async (signal) => {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort);
+    const timeout = setTimeout(abort, 10000);
     try {
       setLoading(true);
       const response = await fetch(`${API_URL}?minutes=${minutes}&limit=100`, {
         cache: 'no-store',
+        signal: controller.signal,
       });
 
       if (!response.ok) {
@@ -56,7 +48,7 @@ function SecurityAlertsTable({ refreshTrigger }) {
       setLastLoaded(new Date());
       setError('');
     } catch (err) {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') return;
       console.error('Security Alerts API:', err);
       setAlerts([]);
       setTotal(0);
@@ -66,23 +58,19 @@ function SecurityAlertsTable({ refreshTrigger }) {
           : 'Unable to load security alerts from Elasticsearch. Verify Backend and Elasticsearch connectivity.'
       );
     } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
       if (isMountedRef.current) setLoading(false);
     }
   }, [minutes, language]);
 
   useEffect(() => {
     isMountedRef.current = true;
-    loadAlerts();
-
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        loadAlerts();
-      }
-    }, 30000);
+    const stop = startPolling(loadAlerts, 10000);
 
     return () => {
       isMountedRef.current = false;
-      clearInterval(timer);
+      stop();
     };
   }, [loadAlerts, refreshKey, refreshTrigger]);
 
@@ -269,7 +257,7 @@ function SecurityAlertsTable({ refreshTrigger }) {
           <span className="panel-updated-time">
             {t('common.lastUpdated')}:{' '}
             <strong>
-              {lastLoaded.toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US', { hour12: false })}
+              {formatVietnamTime(lastLoaded)}
             </strong>
           </span>
         )}

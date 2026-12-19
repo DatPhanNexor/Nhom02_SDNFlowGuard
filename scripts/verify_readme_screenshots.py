@@ -1,111 +1,153 @@
-"""
-SDNFlowGuard README Screenshot & Media Verification Tool.
-Verifies all 29 laboratory proof PNGs and logo are correctly referenced,
-embedded, case-matched, and exist on disk.
-"""
+"""Verify README relative links, complete evidence inventory and image layout.
 
-import os
+This checks source structure; visual rendering must also be inspected separately.
+"""
 import re
-import sys
+import struct
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+
+class MediaParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+        self.images = []
+        self.details_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "details":
+            self.details_depth += 1
+        if tag == "a" and attrs.get("href"):
+            self.links.append(attrs["href"])
+        if tag == "img":
+            attrs["in_details"] = self.details_depth > 0
+            self.images.append(attrs)
+            self.links.append(attrs.get("src", ""))
+
+    def handle_endtag(self, tag):
+        if tag == "details":
+            self.details_depth = max(0, self.details_depth - 1)
+
+
+def validate(root, content):
+    """Return errors instead of exiting, so regressions can exercise real fixtures."""
+    errors = []
+    root = Path(root).resolve()
+    media = MediaParser()
+    media.feed(content)
+    markdown_links = re.findall(r"!?\[[^\]]*\]\(([^\s)]+)\)", content)
+    links = set(markdown_links + media.links)
+    for link in sorted(links):
+        parsed = urlsplit(link)
+        if parsed.scheme or parsed.netloc or not parsed.path:
+            continue
+        relative = unquote(parsed.path)
+        target = root
+        for part in Path(relative).parts:
+            if part in (".", ""):
+                continue
+            if part == ".." or not target.is_dir() or part not in {p.name for p in target.iterdir()}:
+                errors.append(f"Missing, unsafe or case-mismatched link: {link}")
+                break
+            target /= part
+        else:
+            if not target.resolve().is_relative_to(root) or not target.exists():
+                errors.append(f"Invalid local link: {link}")
+
+    disk = {p.name for p in (root / "screenshots").glob("*.png")}
+    referenced = {unquote(urlsplit(link).path).removeprefix("screenshots/")
+                  for link in links if link.startswith("screenshots/")}
+    if not disk:
+        errors.append("No screenshot inventory found")
+    for missing in sorted(disk - referenced):
+        errors.append(f"Screenshot missing from evidence index: {missing}")
+
+    if re.search(r"!\[[^\]]*\]\(", content):
+        errors.append("Use independent centered HTML blocks for selected images")
+    logo = "screenshots/sdnflowguard-logo.png"
+    if not media.images or media.images[0].get("src") != logo:
+        errors.append("Original logo must be the first image")
+    if len(media.images) != len(disk) or len({a.get("src") for a in media.images}) != len(disk):
+        errors.append("Embed each evidence image and the original logo exactly once")
+    featured = [a for a in media.images if not a["in_details"] and a.get("src") != logo]
+    expected_featured = {
+        "screenshots/Hinh_4.6_Dashboard_RX_TX.png",
+        "screenshots/Hinh_4.4_Topo_6Switch_9Host.png",
+        "screenshots/Hinh_4.8_Anomaly_Host_Correlation.png",
+        "screenshots/Hinh_4.10_DecisionLogs_93_Actions.png",
+    }
+    if {a.get("src") for a in featured} != expected_featured or len(featured) != 4:
+        errors.append("Feature exactly Dashboard, Topology, Anomaly Detection and Decision Logs")
+    blocks = re.findall(r"<p\b[^>]*>.*?</p>", content, re.DOTALL | re.IGNORECASE)
+    image_blocks = [block for block in blocks if re.search(r"<img\b", block, re.IGNORECASE)]
+    if len(image_blocks) != len(media.images):
+        errors.append("Each image must have its own paragraph")
+    for block in image_blocks:
+        parsed = MediaParser()
+        parsed.feed(block)
+        if len(parsed.images) != 1 or not re.match(r'<p\s+align=["\x27]center["\x27]\s*>', block):
+            errors.append("Image block must be independently centered with one image")
+            continue
+        attrs = parsed.images[0]
+        is_logo = attrs.get("src") == logo
+        if "height" in attrs or "style" in attrs:
+            errors.append("Image must retain its natural aspect ratio without height/style")
+        try:
+            width = int(attrs.get("width", "0"))
+            image_path = root / attrs.get("src", "")
+            # Read only the PNG header; no imaging dependency or image mutation.
+            with image_path.open("rb") as png:
+                header = png.read(24)
+            if header[:8] != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("Invalid PNG header")
+            native_width, native_height = struct.unpack(">II", header[16:24])
+            if is_logo:
+                if width != 260:
+                    errors.append("Logo width must be 260")
+            elif native_width >= native_height:
+                if not 850 <= width <= 900:
+                    errors.append("Landscape image width must be 850 to 900")
+            elif not 1 <= width <= min(600, native_width):
+                errors.append("Portrait image must fit its natural width, at most 600")
+        except (OSError, ValueError, struct.error):
+            errors.append("Image must have a valid PNG and numeric width")
+        if not attrs.get("alt", "").strip() or (not is_logo and not re.search(r"<em>[^<]+</em>", block)):
+            errors.append("Image requires alt text and a caption")
+        if not is_logo and not re.search(r'<a\s+href=["\x27]' + re.escape(attrs.get("src", "")) + r'["\x27]', block):
+            errors.append("Image anchor must link to the same original file")
+    if not re.search(r'<h1\s+align="center">\s*SDNFlowGuard\s*</h1>', content):
+        errors.append("Keep the centered SDNFlowGuard title")
+    for introduction in (
+        "Automated Software-Defined Network Defense & Security Monitoring Platform",
+        "Nghiên cứu và triển khai phòng thủ mạng tự động qua SDN tích hợp giám sát bằng ELK Stack.",
+    ):
+        if introduction not in content:
+            errors.append("Required header introduction is missing")
+    if content.count("```") % 2:
+        errors.append("Unclosed fenced code block")
+    return errors
 
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    readme_path = root / "README.md"
-    screenshots_dir = root / "screenshots"
-
-    print("============================================================")
-    print(" SDNFlowGuard README & Screenshot Integrity Verifier")
-    print("============================================================")
-
-    if not readme_path.is_file():
-        print(f"[FAIL] README.md not found at {readme_path}")
-        sys.exit(1)
-
-    if not screenshots_dir.is_dir():
-        print(f"[FAIL] screenshots/ directory not found at {screenshots_dir}")
-        sys.exit(1)
-
-    # 1. Enumerate actual files on disk
-    disk_files = {f for f in os.listdir(screenshots_dir) if f.endswith(".png")}
-    print(f"Total PNG files on disk in screenshots/: {len(disk_files)}")
-    expected_count = 30  # 29 proof PNGs + 1 logo
-    if len(disk_files) != expected_count:
-        print(f"[WARN] Expected {expected_count} PNGs, found {len(disk_files)}")
-
-    # 2. Parse README.md for image references
-    with open(readme_path, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    # Match ![alt](path) or <img src="path"
-    md_img_pattern = re.compile(r"!\[(.*?)\]\((screenshots/[^\)]+)\)")
-    html_img_pattern = re.compile(r'<img[^>]+src=["\'](screenshots/[^"\']+)["\']')
-
-    md_matches = md_img_pattern.findall(content)
-    html_matches = html_img_pattern.findall(content)
-
-    referenced_files = set()
-    for _, path in md_matches:
-        filename = Path(path).name
-        referenced_files.add(filename)
-
-    for path in html_matches:
-        filename = Path(path).name
-        referenced_files.add(filename)
-
-    print(f"Total unique images referenced in README.md: {len(referenced_files)}")
-
-    # 3. Check for broken links (referenced in README but not on disk)
-    broken_links = []
-    case_mismatches = []
-    for ref in referenced_files:
-        exact_path = screenshots_dir / ref
-        if not exact_path.exists():
-            broken_links.append(ref)
-        else:
-            # Check exact case on disk (important for Linux / GitHub)
-            actual_case_matches = [f for f in disk_files if f == ref]
-            if not actual_case_matches:
-                case_mismatches.append(ref)
-
-    if broken_links:
-        print(f"[FAIL] Found {len(broken_links)} broken image links in README.md:")
-        for b in broken_links:
-            print(f"  - screenshots/{b}")
-        sys.exit(1)
-    else:
-        print("  [PASS] Zero broken image links.")
-
-    if case_mismatches:
-        print(f"[FAIL] Found {len(case_mismatches)} case mismatches:")
-        for c in case_mismatches:
-            print(f"  - {c}")
-        sys.exit(1)
-    else:
-        print("  [PASS] All image references match disk filenames with exact case sensitivity.")
-
-    # 4. Check that all 29 demonstration screenshots are referenced
-    proof_files = {f for f in disk_files if f != "sdnflowguard-logo.png"}
-    missing_proofs = proof_files - referenced_files
-
-    if missing_proofs:
-        print(f"[FAIL] {len(missing_proofs)} demonstration screenshots not referenced in README.md:")
-        for m in sorted(missing_proofs):
-            print(f"  - screenshots/{m}")
-        sys.exit(1)
-    else:
-        print(f"  [PASS] All {len(proof_files)} demonstration screenshots are directly embedded in README.md.")
-
-    # 5. Check logo is referenced
-    if "sdnflowguard-logo.png" in referenced_files:
-        print("  [PASS] Official sdnflowguard-logo.png is embedded in header.")
-    else:
-        print("[FAIL] sdnflowguard-logo.png is not embedded in README.md.")
-        sys.exit(1)
-
-    print("\n[SUCCESS] README screenshot audit passed completely (29/29 proofs + 1 logo verified).")
+    try:
+        content = (root / "README.md").read_text(encoding="utf-8")
+        errors = validate(root, content)
+    except (OSError, UnicodeError) as exc:
+        errors = [str(exc)]
+    for error in errors:
+        print(f"[FAIL] {error}")
+    if errors:
+        return 1
+    count = len(list((root / "screenshots").glob("*.png")))
+    print(f"[PASS] {count}/{count} evidence files linked; all relative links match exact case.")
+    print("[PASS] Original logo, four featured screenshots and collapsed evidence: centered, captioned, natural aspect ratio.")
+    print("[NOTE] Structural validation does not replace wide/narrow visual inspection.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

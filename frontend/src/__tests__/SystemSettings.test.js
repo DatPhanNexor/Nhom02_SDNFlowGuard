@@ -81,9 +81,9 @@ describe('SystemSettings Enterprise Layout & Functional Verification', () => {
     const occurrences = (noticeText.match(/Runtime Precedence Notice:/g) || []).length;
     expect(occurrences).toBe(1);
 
-    // Check all 3 section headings
+    // Check all 4 section headings (Detection Mode, Application Variables, Operator Session Auth, Runtime Config)
     const sectionHeadings = screen.getAllByRole('heading', { level: 3 });
-    expect(sectionHeadings).toHaveLength(3);
+    expect(sectionHeadings).toHaveLength(4);
   });
 
   test('verifies Vietnamese localization without duplicate notice prefix', async () => {
@@ -137,5 +137,27 @@ describe('SystemSettings Enterprise Layout & Functional Verification', () => {
 
     const copyBtn = screen.getByTitle(/Copy active configuration JSON/i);
     expect(copyBtn).toBeInTheDocument();
+  });
+
+  test('manages operator session API key strictly in sessionStorage without localStorage persistence', async () => {
+    window.sessionStorage.clear();
+    window.localStorage.clear();
+    renderSettings('en');
+    await screen.findByDisplayValue('127.0.0.1');
+
+    const keyInput = screen.getByLabelText(/Operator Session API Key/i);
+    expect(keyInput).toHaveAttribute('type', 'password');
+    expect(screen.getByTestId('session-key-status')).toHaveTextContent(/No Session Key Set/i);
+
+    fireEvent.change(keyInput, { target: { value: 'unit-test-ephemeral-token' } });
+    fireEvent.click(screen.getByRole('button', { name: /Set Session Key/i }));
+
+    expect(window.sessionStorage.getItem('sdnflow_operator_api_key')).toBe('unit-test-ephemeral-token');
+    expect(window.localStorage.getItem('sdnflow_operator_api_key')).toBeNull();
+    expect(screen.getByTestId('session-key-status')).toHaveTextContent(/Session Key Active/i);
+
+    fireEvent.click(screen.getByRole('button', { name: /Clear Session Key/i }));
+    expect(window.sessionStorage.getItem('sdnflow_operator_api_key')).toBeNull();
+    expect(screen.getByTestId('session-key-status')).toHaveTextContent(/No Session Key Set/i);
   });
 });

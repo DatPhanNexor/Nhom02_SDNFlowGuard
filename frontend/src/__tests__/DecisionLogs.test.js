@@ -5,6 +5,7 @@ import axios from 'axios';
 import { LanguageProvider } from '../i18n/LanguageContext';
 import { ThemeProvider } from '../theme/ThemeContext';
 import DecisionLogs from '../pages/DecisionLogs';
+import { actionStatus, formatVietnamTime, startPolling } from '../services/api';
 
 jest.mock('axios', () => ({
   __esModule: true,
@@ -156,7 +157,46 @@ describe('DecisionLogs Enterprise Layout & Audit Integrity', () => {
     expect(automatedBadges.length).toBeGreaterThanOrEqual(1);
 
     // Check that unverified dataplane subtext is rendered
-    const dryRunStatuses = screen.getAllByText('DRY_RUN (Chưa xác minh Dataplane)');
+    const dryRunStatuses = screen.getAllByText('NOT VERIFIED');
     expect(dryRunStatuses.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('Vietnam time and audit refresh', () => {
+  test('converts legacy UTC, explicit UTC and offsets exactly once, including midnight', () => {
+    expect(formatVietnamTime('2026-12-12 14:13:40')).toBe('12/12/2026 21:13:40 UTC+7');
+    expect(formatVietnamTime('2026-12-12T14:13:40Z')).toBe('12/12/2026 21:13:40 UTC+7');
+    expect(formatVietnamTime('2026-12-12T21:13:40+07:00')).toBe('12/12/2026 21:13:40 UTC+7');
+    expect(formatVietnamTime('2026-12-12T18:05:09Z')).toBe('13/12/2026 01:05:09 UTC+7');
+    expect(formatVietnamTime('invalid')).toBe('—');
+  });
+
+  test('reject and failure take precedence over simulation', () => {
+    expect(actionStatus({ status: 'REJECTED_BY_SAFETY_GATE', dry_run: true })).toBe('REJECTED_BY_SAFETY_GATE');
+    expect(actionStatus({ status: 'FAILED', dry_run: true })).toBe('FAILED');
+    expect(actionStatus({ status: 'ROLLBACK_SIMULATED', dry_run: true })).toBe('ROLLBACK_SIMULATED');
+    expect(actionStatus({ action_type: 'Block' })).toBe('NOT VERIFIED');
+  });
+
+  test('polling waits for completion and aborts on cleanup', async () => {
+    jest.useFakeTimers();
+    let resolve;
+    let capturedSignal;
+    const task = jest.fn((signal) => { capturedSignal = signal; return new Promise((done) => { resolve = done; }); });
+    const stop = startPolling(task, 5000);
+    expect(task).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(20000);
+    expect(task).toHaveBeenCalledTimes(1);
+    resolve();
+    await Promise.resolve();
+    jest.advanceTimersByTime(5000);
+    expect(task).toHaveBeenCalledTimes(2);
+    stop();
+    expect(capturedSignal.aborted).toBe(true);
+    resolve();
+    await Promise.resolve();
+    jest.advanceTimersByTime(10000);
+    expect(task).toHaveBeenCalledTimes(2);
+    jest.useRealTimers();
   });
 });

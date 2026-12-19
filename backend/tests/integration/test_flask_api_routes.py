@@ -165,6 +165,12 @@ class TestFlaskApiRoutes(unittest.TestCase):
         res_invalid = self.client.post("/api/block", json={"srcIp": "999.999.999.999"})
         self.assertEqual(res_invalid.status_code, 400)
 
+        # Invalid MAC or port must return 400 (never ValueError 500)
+        res_bad_mac = self.client.post("/api/block", json={"srcIp": "10.0.0.1", "srcMac": "invalid-mac"})
+        self.assertEqual(res_bad_mac.status_code, 400)
+        res_bad_port = self.client.post("/api/block", json={"srcIp": "10.0.0.1", "ipProto": "TCP", "srcPort": "abc"})
+        self.assertEqual(res_bad_port.status_code, 400)
+
     def test_api_key_enforcement_when_configured(self):
         with patch.dict(os.environ, {"SDNFLOW_API_KEY": "secret-lab-key"}):
             unauth = self.client.post("/api/block", json={"srcIp": "10.0.0.1"})

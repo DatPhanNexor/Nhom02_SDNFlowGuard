@@ -1,3 +1,5 @@
+> **Superseded by:** [FINAL_ENGINEERING_REPORT.md](../../.agent/docs/FINAL_ENGINEERING_REPORT.md)
+
 # SDNFlowGuard — Final Engineering Audit Report
 
 **Audit Date:** 2026-11-18  

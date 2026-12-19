@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import axios from 'axios';
 import { API_BASE_URL } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
 import './Reports.css';
+import { formatVietnamTime, parseUtcTimestamp, startPolling, actionStatus } from '../services/api';
 
 function Reports() {
   const { t } = useLanguage();
@@ -24,8 +25,11 @@ function Reports() {
     enforced_actions: 0,
   });
   const [displayPeriod, setDisplayPeriod] = useState('Last 30 Days');
+  const [defenseMode, setDefenseMode] = useState('UNKNOWN');
   const [lastRefreshed, setLastRefreshed] = useState('');
-  const [isApiOnline, setIsApiOnline] = useState(true);
+  const [isApiOnline, setIsApiOnline] = useState(false);
+  const [operationalTelemetry, setOperationalTelemetry] = useState({ samples_analyzed: 0, last_analysis_utc: null });
+  const requestRef = useRef(null);
 
   const [isLoading, setIsLoading] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -38,7 +42,7 @@ function Reports() {
   const [sortField, setSortField] = useState('timestamp');
   const [sortAsc, setSortAsc] = useState(false);
 
-  const fetchReportData = useCallback(async () => {
+  const fetchReportData = useCallback(async (background = false) => {
     // Validate custom date range if selected
     if (timeRange === 'custom') {
       if (startDate && endDate && startDate > endDate) {
@@ -47,7 +51,11 @@ function Reports() {
       }
     }
 
-    setIsLoading(true);
+    if (background === true && requestRef.current) return;
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
+    if (background !== true) setIsLoading(true);
     setError('');
     setSuccessMessage('');
 
@@ -73,7 +81,8 @@ function Reports() {
         params.source_ip = sourceIp.trim();
       }
 
-      const response = await axios.get(`${API_BASE_URL}/api/get-report`, { params });
+      const response = await axios.get(`${API_BASE_URL}/api/get-report`, { params, timeout: 10000, signal: controller.signal });
+      if (controller.signal.aborted) return;
       const rawRows = Array.isArray(response.data?.data) ? response.data.data : [];
       setReportData(rawRows);
 
@@ -83,19 +92,34 @@ function Reports() {
       if (response.data?.display_period) {
         setDisplayPeriod(response.data.display_period);
       }
+      if (response.data?.operational_telemetry) {
+        setOperationalTelemetry(response.data.operational_telemetry);
+      }
+      if (typeof response.data?.defense_mode === 'string' && response.data.defense_mode.trim()) {
+        setDefenseMode(response.data.defense_mode.trim().toUpperCase());
+      } else {
+        setDefenseMode('UNKNOWN');
+      }
       setIsApiOnline(true);
-      setLastRefreshed(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
-      setCurrentPage(1);
+      setLastRefreshed(formatVietnamTime(new Date()));
+      if (background !== true) setCurrentPage(1);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setIsApiOnline(false);
+      setDefenseMode('UNKNOWN');
       setError(t('reports.errorFetch'));
     } finally {
-      setIsLoading(false);
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setIsLoading(false);
+      }
     }
   }, [reportType, timeRange, startDate, endDate, severity, actionType, initiationSource, sourceIp, t]);
 
   useEffect(() => {
     fetchReportData();
+    const stop = startPolling(() => fetchReportData(true), 10000);
+    return () => { stop(); requestRef.current?.abort(); };
   }, [fetchReportData]);
 
   const handleResetFilters = () => {
@@ -140,6 +164,7 @@ function Reports() {
       const response = await axios.get(`${API_BASE_URL}/api/download-pdf`, {
         params,
         responseType: 'blob',
+        timeout: 30000,
       });
 
       const blob = new Blob([response.data], { type: 'application/pdf' });
@@ -148,8 +173,12 @@ function Reports() {
       const tag = timeRange === 'custom' && startDate && endDate ? `${startDate}_to_${endDate}` : timeRange;
       link.download = `SDNFlowGuard_${reportType}_report_${tag}.pdf`;
       document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      try {
+        link.click();
+      } finally {
+        link.remove();
+        window.URL.revokeObjectURL(link.href);
+      }
       setSuccessMessage(t('reports.exportSuccess'));
     } catch (err) {
       setError(t('reports.errorDownload'));
@@ -173,7 +202,10 @@ function Reports() {
     list.sort((a, b) => {
       let va = a[sortField];
       let vb = b[sortField];
-      if (sortField === 'score') {
+      if (sortField === 'timestamp') {
+        va = parseUtcTimestamp(va).getTime();
+        vb = parseUtcTimestamp(vb).getTime();
+      } else if (sortField === 'score') {
         va = Number(va || 0);
         vb = Number(vb || 0);
       } else {
@@ -232,6 +264,9 @@ function Reports() {
                 {t('reports.lastRefreshedLabel')} {lastRefreshed}
               </span>
             )}
+            <span className="telemetry-badge">
+              Telemetry monitored: {operationalTelemetry.samples_analyzed || 0} samples (excluded from Security Events)
+            </span>
           </div>
         </div>
 
@@ -264,7 +299,7 @@ function Reports() {
             <div className="kpi-content">
               <div className="kpi-label">{t('reports.kpi.securityEvents')}</div>
               <div className="kpi-value">{kpi.security_events}</div>
-              <div className="kpi-subtext">Telemetry & SIEM Sensor Alerts</div>
+              <div className="kpi-subtext">Security events only · raw telemetry excluded</div>
             </div>
           </div>
 
@@ -295,7 +330,7 @@ function Reports() {
                 <span className="kpi-separator">/</span>
                 <span className="enf-count">{kpi.enforced_actions} Enf</span>
               </div>
-              <div className="kpi-subtext">{t('reports.kpi.enforcementModeTag')}</div>
+              <div className="kpi-subtext">{t('reports.kpi.enforcementModeTag', { mode: defenseMode })}</div>
             </div>
           </div>
         </div>
@@ -554,7 +589,7 @@ function Reports() {
                 {t('reports.auditReportTitle', { type: reportTypeTitle })}
               </h3>
               <p className="preview-card-subtitle">
-                {displayPeriod} &bull; {reportData.length} {t('reports.recordsAvailable', { count: reportData.length })}
+                {displayPeriod} &bull; {t('reports.recordsAvailable', { count: reportData.length })}
               </p>
             </div>
             <div className="preview-badges">
@@ -667,7 +702,7 @@ function Reports() {
                         <tr key={index}>
                           <td style={{ color: 'var(--text-muted, #94a3b8)', fontSize: 12 }}>{globalIdx}</td>
                           <td style={{ whiteSpace: 'nowrap', fontFamily: 'monospace', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                            {row.timestamp}
+                            {formatVietnamTime(row.timestamp)}
                           </td>
                           <td>
                             <span className="ip-chip">{row.source_ip || 'N/A'}</span>
@@ -698,19 +733,25 @@ function Reports() {
                     paginatedData.map((row, index) => {
                       const actionLower = String(row.action_type || '').toLowerCase();
                       let actionClass = 'action-chip-default';
-                      if (actionLower.includes('block')) actionClass = 'action-chip-block';
+                      if (actionLower.includes('unblock')) actionClass = 'action-chip-unblock';
+                      else if (actionLower.includes('block')) actionClass = 'action-chip-block';
                       else if (actionLower.includes('rate')) actionClass = 'action-chip-rate';
                       else if (actionLower.includes('redirect')) actionClass = 'action-chip-redirect';
-                      else if (actionLower.includes('unblock')) actionClass = 'action-chip-unblock';
 
                       const isAutomated = String(row.admin_or_automated || '').toLowerCase().includes('auto');
+                      const enforcementMode = String(row.enforcement_mode || (row.dry_run === true ? 'DRY_RUN (SIMULATED)' : 'UNKNOWN'));
+                      const modeClass = enforcementMode.includes('DRY_RUN')
+                        ? 'mode-dry-run'
+                        : ['VERIFIED', 'ACTIVE_ENFORCEMENT (LIVE)'].includes(enforcementMode)
+                          ? 'mode-live'
+                          : 'mode-unknown';
                       const globalIdx = (currentPage - 1) * pageSize + index + 1;
 
                       return (
                         <tr key={index}>
                           <td style={{ color: 'var(--text-muted, #94a3b8)', fontSize: 12 }}>{globalIdx}</td>
                           <td style={{ whiteSpace: 'nowrap', fontFamily: 'monospace', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                            {row.timestamp}
+                            {formatVietnamTime(row.timestamp)}
                           </td>
                           <td>
                             <span className={`action-chip ${actionClass}`}>
@@ -726,13 +767,13 @@ function Reports() {
                             </span>
                           </td>
                           <td>
-                            <span className="mode-chip mode-dry-run">
-                              DRY_RUN (SIMULATED)
+                            <span className={`mode-chip ${modeClass}`}>
+                              {enforcementMode}
                             </span>
                           </td>
                           <td>
                             <span className="status-chip status-staged">
-                              STAGED_POLICY
+                              {actionStatus(row)}
                             </span>
                           </td>
                           <td style={{ fontSize: 13, maxWidth: 300 }}>{row.reason}</td>

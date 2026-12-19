@@ -127,6 +127,10 @@ def evaluate_safety_gate(
     ip_actions = {"block_ip", "unblock_ip", "throttle_traffic", "redirect_traffic", "prioritize_traffic"}
     port_actions = {"disable_port", "enable_port"}
 
+    if action_type in ip_actions and not target_ip and not dst_ip:
+        safety_checks["valid_and_unprotected_target"] = False
+        rejection_reasons.append("Target IP check failed: an explicit source or destination IP is required.")
+
     if action_type in ip_actions or target_ip is not None or dst_ip is not None:
         if target_ip is not None:
             protected, prot_reason = is_protected_ip(
@@ -138,6 +142,18 @@ def evaluate_safety_gate(
             if protected:
                 safety_checks["valid_and_unprotected_target"] = False
                 rejection_reasons.append(f"Target IP check failed: {prot_reason}")
+            else:
+                # Blast-radius guard: refuse overly broad CIDR blocks (IPv4 < /24, IPv6 < /64)
+                try:
+                    net = ipaddress.ip_network(str(target_ip).strip(), strict=False)
+                    min_prefix = 24 if net.version == 4 else 64
+                    if net.prefixlen < min_prefix:
+                        safety_checks["valid_and_unprotected_target"] = False
+                        rejection_reasons.append(
+                            f"Blast-radius check failed: prefix /{net.prefixlen} exceeds max allowed scope (/{min_prefix})."
+                        )
+                except ValueError:
+                    pass
 
         if dst_ip is not None and dst_ip != target_ip:
             dst_protected, dst_prot_reason = is_protected_ip(
@@ -161,8 +177,12 @@ def evaluate_safety_gate(
     is_operator_authenticated = bool(operator_authenticated)
     valid_operator_approval = (operator_approved or manual_operator_override) and is_operator_authenticated
 
-    # Evidence attribution check: required for automated actions; authenticated manual operator override allowed in lab UI
-    if (manual_operator_override and is_operator_authenticated) or action_type in ("unblock_ip", "enable_port"):
+    # Evidence attribution check: required for automated actions; manual override strictly requires
+    # verified server-side operator authentication in BOTH MANUAL_APPROVAL and ACTIVE_ENFORCEMENT.
+    if (
+        (manual_operator_override and is_operator_authenticated)
+        or action_type in ("unblock_ip", "enable_port")
+    ):
         safety_checks["evidence_attribution_satisfied"] = True
     elif source_ip_attributed and historical_alert_correlation_verified and not test_only:
         safety_checks["evidence_attribution_satisfied"] = True
@@ -179,7 +199,13 @@ def evaluate_safety_gate(
     # Operator approval check
     requires_manual = mode_upper == DefenseMode.MANUAL_APPROVAL.value
     if mode_upper == DefenseMode.ACTIVE_ENFORCEMENT.value:
-        safety_checks["operator_approval_satisfied"] = True
+        if manual_operator_override and action_type not in ("unblock_ip", "enable_port") and not is_operator_authenticated:
+            safety_checks["operator_approval_satisfied"] = False
+            rejection_reasons.append(
+                "Manual operator action in ACTIVE_ENFORCEMENT requires authenticated operator credentials (X-SDNFlow-API-Key)."
+            )
+        else:
+            safety_checks["operator_approval_satisfied"] = True
     elif mode_upper == DefenseMode.MANUAL_APPROVAL.value and valid_operator_approval:
         safety_checks["operator_approval_satisfied"] = True
     else:

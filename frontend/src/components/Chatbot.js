@@ -4,6 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import { API_BASE_URL, getApiHeaders } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
 import './Chatbot.css';
+import { formatVietnamTime } from '../services/api';
 
 function Chatbot() {
   const { language, t } = useLanguage();
@@ -39,7 +40,7 @@ function Chatbot() {
 
   const formatTimestamp = () => {
     const now = new Date();
-    return now.toTimeString().split(' ')[0];
+    return formatVietnamTime(now);
   };
 
   const sendMessage = async (textToSend) => {
@@ -75,7 +76,7 @@ function Chatbot() {
 
       const botMessage = {
         sender: 'bot',
-        text: response.data.answer || (language === 'en' ? 'No response received from system.' : 'Không nhận được phản hồi từ hệ thống.'),
+        text: response.data.answer || t('chatbot.noResponse'),
         timestamp: formatTimestamp(),
       };
       setMessages((prev) => [...prev, botMessage]);

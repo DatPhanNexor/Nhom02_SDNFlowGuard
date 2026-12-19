@@ -1,0 +1,17 @@
+# ==============================================================================
+# SDNFlowGuard Isolated Lab Profile Override (docker-compose.lab.yml)
+# Usage (explicit isolated Mininet/OVS lab ONLY):
+#   docker compose -f docker-compose.yml -f docker-compose.lab.yml up -d
+#
+# Never deploy this profile on untrusted or public networks. Set a strong
+# SDNFLOW_API_KEY via .env for authenticated operator mutations.
+# ==============================================================================
+services:
+  backend:
+    environment:
+      - SDNFLOW_DEFENSE_MODE=${SDNFLOW_LAB_DEFENSE_MODE:-ACTIVE_ENFORCEMENT}
+      - SDNFLOW_API_KEY=${SDNFLOW_LAB_API_KEY:-sdnflowguard-lab-operator-key}
+      - SDNFLOW_DETECTOR_THRESHOLD_PPS=${SDNFLOW_DETECTOR_THRESHOLD_PPS:-15}
+      - SDNFLOW_DETECTOR_CONSECUTIVE=${SDNFLOW_DETECTOR_CONSECUTIVE:-2}
+      - SDNFLOW_FLOW_SYNC_ENABLED=true
+      - SDNFLOW_FLOW_SYNC_INTERVAL=10

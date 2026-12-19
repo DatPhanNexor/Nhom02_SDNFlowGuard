@@ -1,3 +1,5 @@
+> **Superseded by:** [FINAL_DEMO_RUNBOOK.md](../operations/FINAL_DEMO_RUNBOOK.md)
+
 # Operational Runbook & Live Defense Demonstration Guide
 
 ## 1. Pre-Demo Checklist (3 Minutes)

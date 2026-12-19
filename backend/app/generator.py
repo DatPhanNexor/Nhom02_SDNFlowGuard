@@ -34,10 +34,21 @@ def point_to_point_intent(
     dst_device,
     src_port,
     dst_port,
+    destination_mac=None,
     app_id="org.onosproject.cli",
-    priority=200,
+    priority=40000,
 ):
-    """Create a Point-to-Point Intent to reroute traffic between two devices."""
+    """Create a Point-to-Point Intent that intercepts IPv4 traffic from source_ip
+    and rewrites destination IP/MAC to redirect packets to the honeypot egress point."""
+    clean_src = str(source_ip).split("/")[0].strip()
+    clean_dst = str(destination_ip).split("/")[0].strip()
+    instructions = [
+        {"type": "L3MODIFICATION", "subtype": "IPV4_DST", "ip": clean_dst},
+    ]
+    if destination_mac:
+        instructions.append(
+            {"type": "L2MODIFICATION", "subtype": "ETH_DST", "mac": str(destination_mac).strip()}
+        )
     intent = {
         "type": "PointToPointIntent",
         "appId": app_id,
@@ -45,9 +56,11 @@ def point_to_point_intent(
         "selector": {
             "criteria": [
                 {"type": "ETH_TYPE", "ethType": "0x0800"},
-                {"type": "IPV4_SRC", "ip": f"{source_ip}/32"},
-                {"type": "IPV4_DST", "ip": f"{destination_ip}/32"},
+                {"type": "IPV4_SRC", "ip": f"{clean_src}/32"},
             ]
+        },
+        "treatment": {
+            "instructions": instructions,
         },
         "ingressPoint": {"port": str(src_port), "device": src_device},
         "egressPoint": {"port": str(dst_port), "device": dst_device},

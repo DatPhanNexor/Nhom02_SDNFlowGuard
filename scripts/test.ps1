@@ -70,8 +70,17 @@ if ($LASTEXITCODE -ne 0) { throw "sdn_defense_policy.py --self-test failed" }
 
 # 4. Full Unittest Suite (Contracts, Safety, Unit, Integration, E2E)
 Write-Host "`n[3/5] Running Automated Test Suite (backend/tests)..." -ForegroundColor Cyan
-& $PythonExe -B -m unittest discover -s (Join-Path $ProjectRoot "backend\tests") -v
-if ($LASTEXITCODE -ne 0) { throw "Automated test suite encountered failures." }
+# run.py initializes its database at import time, before tests install fixtures.
+$PreviousDbPath = $env:SDNFLOW_DB_PATH
+$TestDbDir = Join-Path $ProjectRoot (".pytest_cache\test-runs\" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $TestDbDir -Force | Out-Null
+try {
+    $env:SDNFLOW_DB_PATH = Join-Path $TestDbDir "import.db"
+    & $PythonExe -B -m unittest discover -s (Join-Path $ProjectRoot "backend\tests") -v
+    if ($LASTEXITCODE -ne 0) { throw "Automated test suite encountered failures." }
+} finally {
+    $env:SDNFLOW_DB_PATH = $PreviousDbPath
+}
 
 # 5. Frontend Production Build Check
 Write-Host "`n[4/5] Verifying Frontend Production Build..." -ForegroundColor Cyan

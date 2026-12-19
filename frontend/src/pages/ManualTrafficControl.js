@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import {
   API_BASE_URL,
@@ -6,6 +6,7 @@ import {
   isValidIpAddress,
 } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
+import { notifyActionsChanged, formatVietnamTime } from '../services/api';
 
 function ManualTrafficControl() {
   const { language, t } = useLanguage();
@@ -17,6 +18,23 @@ function ManualTrafficControl() {
   const [dryRun, setDryRun] = useState(true);
   const [statusMessage, setStatusMessage] = useState('');
   const [telemetry, setTelemetry] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const inFlight = useRef(false);
+  const [responseTime, setResponseTime] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve(axios.get(`${API_BASE_URL}/api/health`, { timeout: 4000 }))
+      .then((res) => {
+        if (active && res?.data?.defense_mode === 'ACTIVE_ENFORCEMENT') {
+          setDryRun(false);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const resetForm = () => {
     setFormData({});
@@ -33,6 +51,7 @@ function ManualTrafficControl() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (inFlight.current) return;
     setStatusMessage('');
 
     let endpoint = '';
@@ -40,7 +59,7 @@ function ManualTrafficControl() {
 
     switch (action) {
       case 'block':
-      case 'allow':
+      case 'allow': {
         if (
           !isValidIpAddress(formData.srcIp) &&
           !isValidIpAddress(formData.dstIp)
@@ -52,9 +71,37 @@ function ManualTrafficControl() {
           );
           return;
         }
+        const macPattern = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
+        if ((formData.srcMac && !macPattern.test(formData.srcMac.trim())) || (formData.dstMac && !macPattern.test(formData.dstMac.trim()))) {
+          setStatusMessage(
+            language === 'vi'
+              ? 'Lỗi xác thực: Địa chỉ MAC phải đúng định dạng XX:XX:XX:XX:XX:XX.'
+              : 'Validation Error: MAC address must match XX:XX:XX:XX:XX:XX.'
+          );
+          return;
+        }
+        if (formData.prefixLength !== undefined && formData.prefixLength !== '' && (!Number.isInteger(Number(formData.prefixLength)) || Number(formData.prefixLength) < 0 || Number(formData.prefixLength) > 32)) {
+          setStatusMessage(
+            language === 'vi'
+              ? 'Lỗi xác thực: Prefix length (CIDR) phải nằm trong khoảng 0 đến 32.'
+              : 'Validation Error: CIDR prefix length must be between 0 and 32.'
+          );
+          return;
+        }
+        for (const pVal of [formData.srcPort, formData.dstPort]) {
+          if (pVal !== undefined && String(pVal).trim() !== '' && (!/^\d+$/.test(String(pVal).trim()) || Number(pVal) < 1 || Number(pVal) > 65535)) {
+            setStatusMessage(
+              language === 'vi'
+                ? 'Lỗi xác thực: Cổng (Port) phải là số nguyên từ 1 đến 65535.'
+                : 'Validation Error: Port must be an integer between 1 and 65535.'
+            );
+            return;
+          }
+        }
         endpoint = `/api/${action}`;
         requestBody = { ...formData, dry_run: dryRun };
         break;
+      }
       case 'rate-limit':
         if (!isValidIpAddress(hostIp)) {
           setStatusMessage(
@@ -119,11 +166,14 @@ function ManualTrafficControl() {
         return;
     }
 
+    inFlight.current = true;
+    setSubmitting(true);
+    setTelemetry(null);
     try {
       const response = await axios.post(
         `${API_BASE_URL}${endpoint}`,
         requestBody,
-        { headers: getApiHeaders() }
+        { headers: getApiHeaders(), timeout: 15000 }
       );
       setStatusMessage(response.data.message || (language === 'vi' ? 'Yêu cầu đã được xử lý' : 'Action processed'));
       setTelemetry(response.data);
@@ -133,6 +183,11 @@ function ManualTrafficControl() {
         errData?.error || errData?.message || (language === 'vi' ? 'Thao tác không thành công' : 'Failed to apply action')
       );
       setTelemetry(errData || null);
+    } finally {
+      inFlight.current = false;
+      setSubmitting(false);
+      setResponseTime(formatVietnamTime(new Date()));
+      notifyActionsChanged();
     }
   };
 
@@ -179,7 +234,7 @@ function ManualTrafficControl() {
                   <input
                     type="text"
                     value={formData.srcMac || ''}
-                    placeholder="vd: 00:00:00:00:00:01"
+                    placeholder={language === 'vi' ? 'vd: 00:00:00:00:00:01' : 'e.g., 00:00:00:00:00:01'}
                     onChange={(e) => handleInputChange('srcMac', e.target.value)}
                     style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1px solid var(--input-border)', background: 'var(--input-bg)', color: 'var(--input-text)' }}
                   />
@@ -191,7 +246,7 @@ function ManualTrafficControl() {
                   <input
                     type="text"
                     value={formData.dstMac || ''}
-                    placeholder="vd: 00:00:00:00:00:02"
+                    placeholder={language === 'vi' ? 'vd: 00:00:00:00:00:02' : 'e.g., 00:00:00:00:00:02'}
                     onChange={(e) => handleInputChange('dstMac', e.target.value)}
                     style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1px solid var(--input-border)', background: 'var(--input-bg)', color: 'var(--input-text)' }}
                   />
@@ -227,7 +282,7 @@ function ManualTrafficControl() {
                   <input
                     type="text"
                     value={formData.srcPort || ''}
-                    placeholder="vd: 80, 443"
+                    placeholder={language === 'vi' ? 'vd: 80, 443' : 'e.g., 80, 443'}
                     onChange={(e) => handleInputChange('srcPort', e.target.value)}
                     style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1px solid var(--input-border)', background: 'var(--input-bg)', color: 'var(--input-text)' }}
                   />
@@ -239,7 +294,7 @@ function ManualTrafficControl() {
                   <input
                     type="text"
                     value={formData.dstPort || ''}
-                    placeholder="vd: 80, 443"
+                    placeholder={language === 'vi' ? 'vd: 80, 443' : 'e.g., 80, 443'}
                     onChange={(e) => handleInputChange('dstPort', e.target.value)}
                     style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1px solid var(--input-border)', background: 'var(--input-bg)', color: 'var(--input-text)' }}
                   />
@@ -277,7 +332,7 @@ function ManualTrafficControl() {
                   </label>
                   <input
                     type="text"
-                    placeholder="vd: 10.0.0.1"
+                    placeholder={language === 'vi' ? 'vd: 10.0.0.1' : 'e.g., 10.0.0.1'}
                     value={hostIp}
                     onChange={(e) => setHostIp(e.target.value)}
                     style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1px solid var(--input-border)', background: 'var(--input-bg)', color: 'var(--input-text)' }}
@@ -345,7 +400,7 @@ function ManualTrafficControl() {
                   </label>
                   <input
                     type="text"
-                    placeholder="vd: 10.0.0.6 (Honeypot)"
+                    placeholder={language === 'vi' ? 'vd: 10.0.0.6 (Honeypot)' : 'e.g., 10.0.0.6 (Honeypot)'}
                     value={redirectIp}
                     onChange={(e) => setRedirectIp(e.target.value)}
                     style={{ width: '100%', padding: '8px 10px', borderRadius: 6, border: '1px solid var(--input-border)', background: 'var(--input-bg)', color: 'var(--input-text)' }}
@@ -419,13 +474,22 @@ function ManualTrafficControl() {
     if (!res) return null;
     const status = String(res.status || res.enforcement_status || '').toUpperCase();
     const isDryRun = res.dry_run || status.includes('DRY_RUN') || status.includes('STAGED');
-    const isRejected = status.includes('REJECT') || status.includes('FAIL') || status.includes('DENIED');
+    const isRejected = status.includes('REJECT') || status.includes('DENIED');
     const isRollback = status.includes('ROLLBACK');
     const isDataplane = status.includes('DATAPLANE_VERIFIED');
     const isInstalled = res.rule_installed === true || status.includes('RULE_INSTALLED');
     const isAccepted = status.includes('CONTROLLER_ACCEPTED') || status.includes('ACCEPTED');
     const isApprovalReq = status.includes('APPROVAL_REQUIRED') || status.includes('OPERATOR');
 
+    if (status.includes('FAIL') || status.includes('ERROR')) {
+      return { badge: t('manualControl.stageFailed'), bg: '#b91c1c', color: '#ffffff' };
+    }
+    if (isRejected) {
+      return { badge: t('manualControl.stageSafetyGateRejected'), bg: '#dc2626', color: '#ffffff' };
+    }
+    if (status === 'ROLLBACK_SIMULATED' || (isRollback && isDryRun)) {
+      return { badge: 'ROLLBACK_SIMULATED · executed: false', bg: '#0284c7', color: '#ffffff' };
+    }
     if (isDryRun) {
       return {
         badge: t('manualControl.stageDryRun'),
@@ -442,7 +506,7 @@ function ManualTrafficControl() {
     }
     if (isRollback) {
       return {
-        badge: t('manualControl.stageRollbackVerified'),
+        badge: status,
         bg: '#059669',
         color: '#ffffff',
       };
@@ -591,8 +655,10 @@ function ManualTrafficControl() {
             <div><strong>{t('manualControl.selectedAction')}</strong> <code style={{ color: '#0284c7' }}>{action.toUpperCase()}</code></div>
             <div>
               <strong>{t('manualControl.targetSubject')}</strong>{' '}
-              {formData.srcIp || hostIp ? (
-                <code style={{ color: '#0284c7', fontWeight: 600 }}>{formData.srcIp || hostIp}</code>
+              {(action === 'rate-limit' ? hostIp : formData.srcIp || formData.dstIp || hostIp) ? (
+                <code style={{ color: '#0284c7', fontWeight: 600 }}>
+                  {action === 'rate-limit' ? hostIp : formData.srcIp || formData.dstIp || hostIp}
+                </code>
               ) : (
                 <code style={{ color: '#e11d48', fontWeight: 600 }}>
                   {language === 'vi' ? 'Chưa chỉ định (Cần nhập IP)' : 'Not specified (IP required)'}
@@ -607,6 +673,7 @@ function ManualTrafficControl() {
         <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
           <button
             type="submit"
+            disabled={submitting}
             style={{
               padding: '10px 22px',
               background: '#0284c7',
@@ -679,6 +746,7 @@ function ManualTrafficControl() {
               {telemetry.message}
             </p>
           )}
+          <p>{responseTime}</p>
           <pre style={{ margin: 0, overflowX: 'auto', fontSize: 12, color: '#e2e8f0', lineHeight: 1.4, background: '#1e293b', padding: 12, borderRadius: 6 }}>
             {JSON.stringify(telemetry, null, 2)}
           </pre>

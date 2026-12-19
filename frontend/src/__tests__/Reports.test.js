@@ -15,6 +15,7 @@ jest.mock('axios', () => ({
 
 const mockAnomaliesData = {
   data: {
+    defense_mode: 'MANUAL_APPROVAL',
     display_period: 'Last 30 Days',
     kpi: {
       total_records: 2,
@@ -48,6 +49,7 @@ const mockAnomaliesData = {
 
 const mockActionsData = {
   data: {
+    defense_mode: 'ACTIVE_ENFORCEMENT',
     display_period: 'Last 30 Days',
     kpi: {
       total_records: 2,
@@ -60,6 +62,7 @@ const mockActionsData = {
       {
         timestamp: '2026-11-17 16:49:32',
         action_type: 'Redirect',
+        enforcement_mode: 'ACTIVE_ENFORCEMENT (LIVE)',
         source_ip: '10.0.0.1',
         reason: 'Redirected traffic from 10.0.0.1 to 10.0.0.6.',
         admin_or_automated: 'Automated',
@@ -67,6 +70,7 @@ const mockActionsData = {
       {
         timestamp: '2026-11-13 02:46:59',
         action_type: 'Block',
+        enforcement_mode: 'DRY_RUN (SIMULATED)',
         source_ip: '10.0.0.1/32',
         reason: 'Blocked traffic for 10.0.0.1/32 to 10.0.0.2/32.',
         admin_or_automated: 'Admin',
@@ -134,9 +138,10 @@ describe('SOC Reporting & Audit Center Master Verification (V20)', () => {
     expect(screen.getByText('Simulated / Enforced Actions')).toBeInTheDocument();
 
     // Header Badges
-    expect(screen.getByText(/API: ONLINE/i)).toBeInTheDocument();
+    expect(await screen.findByText(/API: ONLINE/i)).toBeInTheDocument();
     expect(screen.getByText(/Data Source: SQLite/i)).toBeInTheDocument();
     expect(screen.getByText(/Timezone: Asia\/Ho_Chi_Minh/i)).toBeInTheDocument();
+    expect(screen.getByText('Current defense mode: MANUAL_APPROVAL')).toBeInTheDocument();
 
     // Data rows loaded
     expect(await screen.findByText('10.0.0.2')).toBeInTheDocument();
@@ -156,6 +161,7 @@ describe('SOC Reporting & Audit Center Master Verification (V20)', () => {
     expect(await screen.findByText(/Báo cáo kiểm toán: Nhật ký can thiệp phòng vệ & Kiểm toán/i)).toBeInTheDocument();
     expect(await screen.findByText('Redirected traffic from 10.0.0.1 to 10.0.0.6.')).toBeInTheDocument();
     expect(screen.getByText('10.0.0.1/32')).toBeInTheDocument();
+    expect(screen.getByText('ACTIVE_ENFORCEMENT (LIVE)')).toBeInTheDocument();
   });
 
   test('switches time range to All Time and queries without hardcoded dates', async () => {
@@ -235,6 +241,25 @@ describe('SOC Reporting & Audit Center Master Verification (V20)', () => {
       );
     });
     expect(await screen.findByText(/PDF report exported successfully/i)).toBeInTheDocument();
+    expect(window.URL.revokeObjectURL).toHaveBeenCalledWith('blob:http://localhost/test-uuid');
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+  });
+
+  test('keeps unverified outcomes neutral and distinguishes unblock from block', async () => {
+    axios.get.mockResolvedValue({ data: {
+      ...mockActionsData.data,
+      data: [
+        { ...mockActionsData.data.data[0], action_type: 'Unblock', enforcement_mode: 'UNVERIFIED' },
+        { ...mockActionsData.data.data[1], enforcement_mode: 'VERIFIED' },
+      ],
+    } });
+    renderReports('en');
+    await screen.findByText('Current defense mode: ACTIVE_ENFORCEMENT');
+    fireEvent.change(screen.getByLabelText('Report Type:'), { target: { value: 'actions' } });
+    expect(await screen.findByText('UNVERIFIED')).toHaveClass('mode-unknown');
+    expect(screen.getByText('VERIFIED')).toHaveClass('mode-live');
+    expect(screen.getByText('Unblock', { selector: 'span' })).toHaveClass('action-chip-unblock');
+    expect(screen.getByText('Block', { selector: 'span' })).toHaveClass('action-chip-block');
   });
 
   test('handles API fetch failure gracefully with offline badge', async () => {
@@ -246,5 +271,14 @@ describe('SOC Reporting & Audit Center Master Verification (V20)', () => {
       expect(screen.getByText('Không thể tải dữ liệu báo cáo. Vui lòng thử lại.')).toBeInTheDocument();
     });
     expect(screen.getByText(/API: MẤT KẾT NỐI/i)).toBeInTheDocument();
+  });
+
+  test('does not present a cached defense mode as current after the API goes offline', async () => {
+    renderReports('en');
+    await screen.findByText('Current defense mode: MANUAL_APPROVAL');
+    axios.get.mockRejectedValue(new Error('Network error'));
+    fireEvent.change(screen.getByLabelText('Time Range:'), { target: { value: 'all' } });
+    expect(await screen.findByText('Current defense mode: UNKNOWN')).toBeInTheDocument();
+    expect(screen.queryByText('Current defense mode: MANUAL_APPROVAL')).not.toBeInTheDocument();
   });
 });

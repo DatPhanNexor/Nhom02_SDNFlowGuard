@@ -8,11 +8,10 @@ import time
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 
-from sdn_alert_publisher import (
-    already_exists,
-    http_json,
-    LOGSTASH_URL,
-)
+try:
+    from .sdn_alert_publisher import already_exists, http_json, LOGSTASH_URL
+except ImportError:
+    from sdn_alert_publisher import already_exists, http_json, LOGSTASH_URL
 
 
 ELASTIC_URL = (
@@ -134,7 +133,7 @@ def valid_sample(hit):
     )
 
 
-def make_alert(hit, sample, threshold, consecutive):
+def make_alert(hit, sample, threshold, consecutive, test_only=True):
     switch, port, stamp, _, rx, tx, _ = sample
 
     source_id = (
@@ -142,9 +141,10 @@ def make_alert(hit, sample, threshold, consecutive):
         or identity(hit)
     )
 
+    rule_id = "LAB_HIGH_PPS_AUTO_V1" if test_only else "LIVE_HIGH_PPS_AUTO_V1"
     token = json.dumps(
         [
-            RULE_ID,
+            rule_id,
             source_id,
             switch,
             port,
@@ -165,12 +165,12 @@ def make_alert(hit, sample, threshold, consecutive):
         "project": "SDNFlowGuard",
         "source": "SDNFlowGuard-AutoMonitor",
         "telemetry_source": "ONOS",
-        "rule_id": RULE_ID,
+        "rule_id": rule_id,
         "reason": "SUSTAINED_HIGH_PACKET_RATE",
         "severity": "warning",
         "status": "suspected",
-        "test_only": True,
-        "detection_mode": "live_lab_monitor",
+        "test_only": bool(test_only),
+        "detection_mode": "controlled_test" if test_only else "live_monitor",
         "detected_at_utc": stamp,
         "published_at_utc": datetime.now(
             timezone.utc
@@ -184,7 +184,7 @@ def make_alert(hit, sample, threshold, consecutive):
         "consecutive_samples": consecutive,
         "source_event_id": source_id,
         "message": (
-            "Lab monitor: sustained high packet rate"
+            "Sustained high packet rate candidate; not a confirmed attack"
         ),
     }
 

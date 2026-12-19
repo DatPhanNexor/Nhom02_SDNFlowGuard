@@ -1,7 +1,9 @@
 import io
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
+import threading
 import time
 
 from flask import Flask, jsonify, request, send_file
@@ -26,25 +28,32 @@ from app.controller_actions import (  # noqa: E402
 )
 from app.database import (  # noqa: E402
     delete_event_entry,
+    delete_flow_history,
     get_actions,
     get_anomalies,
     get_flows,
     get_setting_value,
     get_settings,
     init_db,
+    preview_flow_deletion,
+    query_flows,
     save_settings,
+    save_event,
 )
-from app.query_elastic import get_documents_by_ip  # noqa: E402
+from app.query_elastic import get_documents_by_ip, search_sdn_telemetry  # noqa: E402
 from app.reception import webhook  # noqa: E402
 from app.report import ReportGenerator  # noqa: E402
 from app.service_stat import get_service_status, get_logstash_pipeline_stats  # noqa: E402
 from app.topology import get_topology_data  # noqa: E402
+from collectors.onos_port_elk_collector import get_collector_status, run_collector  # noqa: E402
+from collectors.sdn_reliable_alert_monitor import run_continuous_monitor  # noqa: E402
 from sdnflowguard.domain.exceptions import ValidationError  # noqa: E402
 from sdnflowguard.infrastructure.configuration.settings import AppSettings  # noqa: E402
 from sdnflowguard.interfaces.http.routes import clean_api_bp  # noqa: E402
 from sdnflowguard.interfaces.http.security import (  # noqa: E402
     check_api_key,
     is_operator_authenticated,
+    require_operator_auth,
     validate_ip_input,
     validate_rate_input,
 )
@@ -71,6 +80,233 @@ CORS(app, resources={r"/*": {"origins": allowed_origins}})
 app.add_url_rule("/webhook", view_func=webhook, methods=["POST"])
 app.register_blueprint(clean_api_bp)
 init_db()
+
+
+def _start_port_telemetry_collector():
+    """Run one in-process collector with the single configured Gunicorn worker."""
+    if os.environ.get("SDNFLOW_TELEMETRY_COLLECTOR", "false").lower() != "true":
+        return None
+    try:
+        interval = max(5, int(os.environ.get("SDNFLOW_TELEMETRY_INTERVAL", "5")))
+    except ValueError:
+        interval = 5
+    worker = threading.Thread(
+        target=run_collector,
+        kwargs={"interval": interval, "count": 0},
+        name="sdnflowguard-port-collector",
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
+PORT_TELEMETRY_COLLECTOR = _start_port_telemetry_collector()
+
+
+def _run_flow_snapshot_sync_loop(interval):
+    """Background ONOS -> SQLite flow history synchronizer (independent of UI sessions)."""
+    consecutive_errors = 0
+    while True:
+        sleep_s = interval
+        try:
+            log_flows_to_database(reconcile_missing=True)
+            consecutive_errors = 0
+        except Exception as exc:
+            consecutive_errors += 1
+            sleep_s = min(interval * (2 ** min(consecutive_errors, 3)), 60)
+            logger.warning("Background ONOS flow sync failed (%s); retry in %ss", exc, sleep_s)
+        time.sleep(sleep_s)
+
+
+def _start_flow_snapshot_sync():
+    if os.environ.get("SDNFLOW_FLOW_SYNC_ENABLED", "false").lower() != "true":
+        return None
+    try:
+        interval = max(5, int(os.environ.get("SDNFLOW_FLOW_SYNC_INTERVAL", "10")))
+    except ValueError:
+        interval = 10
+    worker = threading.Thread(
+        target=_run_flow_snapshot_sync_loop,
+        args=(interval,),
+        name="sdnflowguard-flow-sync",
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
+FLOW_SNAPSHOT_SYNCHRONIZER = _start_flow_snapshot_sync()
+
+DETECTOR_STATUS = {
+    "running": False,
+    "threshold_pps": float(os.environ.get("SDNFLOW_DETECTOR_THRESHOLD_PPS", "15")),
+    "consecutive_samples": int(os.environ.get("SDNFLOW_DETECTOR_CONSECUTIVE", "2")),
+    "cycles": 0,
+    "samples_analyzed": 0,
+    "last_cycle_samples": 0,
+    "candidates_detected": 0,
+    "live_alerts_recorded": 0,
+    "test_alerts_recorded": 0,
+    "last_analysis_utc": None,
+    "last_error": None,
+}
+
+
+def _correlate_alert_host(alert):
+    base = (os.environ.get("SDNFLOW_ONOS_URL") or "http://127.0.0.1:8181/onos/v1").rstrip("/")
+    auth = (
+        os.environ.get("SDNFLOW_ONOS_USER") or "onos",
+        os.environ.get("SDNFLOW_ONOS_PASSWORD") or "rocks",
+    )
+    try:
+        response = requests.get(f"{base}/hosts", auth=auth, timeout=5)
+        response.raise_for_status()
+        for host in response.json().get("hosts", []):
+            if any(
+                location.get("elementId") == alert.get("switch_id")
+                and str(location.get("port")) == str(alert.get("port_number"))
+                for location in host.get("locations", [])
+            ):
+                ips = host.get("ipAddresses") or []
+                return (ips[0] if ips else "0.0.0.0"), (host.get("mac") or "N/A")
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+    return "0.0.0.0", "N/A"
+
+
+def _store_detector_alert(alert):
+    source_ip, source_mac = _correlate_alert_host(alert)
+    peak = float(alert.get("peak_pps") or 0)
+    threshold = max(float(alert.get("threshold_pps") or DETECTOR_STATUS["threshold_pps"]), 0.001)
+    rx_pps = float(alert.get("rx_pps") or 0)
+    score = int(round(min(100.0, 100.0 * peak / (peak + threshold))))
+    test_only = bool(alert.get("test_only", False))
+
+    # Strict attribution verification: port counters alone NEVER prove host attribution.
+    packet_corroborated = (
+        bool(alert.get("packet_evidence_corroborated", False))
+        and bool(alert.get("single_host_port_verified", False))
+        and str(alert.get("source_ip_observed") or "").strip() == source_ip
+        and source_ip not in ("0.0.0.0", "127.0.0.1", "")
+    )
+    utc_verified = bool(alert.get("utc_correlation_verified", False))
+    verification_status = (
+        "TEST_ONLY" if test_only
+        else ("CORROBORATED_INCIDENT" if (packet_corroborated and utc_verified) else "SUSPECTED_PORT_ANOMALY")
+    )
+
+    inserted = save_event({
+        "Source": alert.get("source") or "SDNFlowGuard-AnomalyDetector",
+        "Event": "Sustained High Packet Rate (TEST)" if test_only else "Sustained High Packet Rate (SUSPECTED)",
+        "Score": score,
+        "SourceIP": source_ip,
+        "DestinationIP": "0.0.0.0",
+        "Timestamp": alert.get("detected_at_utc"),
+        "detected_at_utc": alert.get("detected_at_utc"),
+        "alert_key": alert.get("alert_key"),
+        "correlation_id": alert.get("correlation_id") or alert.get("alert_key"),
+        "confidence": alert.get("confidence"),
+        "verification_status": verification_status,
+        "test_only": test_only,
+        "provenance": "TEST" if test_only else "LIVE",
+        "source_mac": source_mac,
+        "switch_id": alert.get("switch_id"),
+        "port_number": alert.get("port_number"),
+        "consecutive_samples": alert.get("consecutive_samples"),
+        "severity": alert.get("severity") or "warning",
+    })
+    if inserted:
+        key = "test_alerts_recorded" if test_only else "live_alerts_recorded"
+        DETECTOR_STATUS[key] = int(DETECTOR_STATUS.get(key, 0)) + 1
+        # Automated live enforcement requires verified packet/host attribution + UTC correlation.
+        # Port-counter-only anomalies remain OBSERVE/SUSPECTED and NEVER auto-block an IP.
+        if (
+            not test_only
+            and packet_corroborated
+            and utc_verified
+            and rx_pps >= threshold
+        ):
+            try:
+                if AppSettings.from_env().defense_mode == "ACTIVE_ENFORCEMENT":
+                    block_ip(
+                        src_ip=source_ip,
+                        admin_or_automated="Automated",
+                        dry_run=False,
+                        test_only=False,
+                        source_ip_attributed=packet_corroborated,
+                        historical_alert_correlation_verified=utc_verified,
+                    )
+            except Exception as exc:
+                logger.warning("Automated live enforcement failed for %s: %s", source_ip, exc)
+    return inserted
+
+
+def _sync_indexed_alerts():
+    elk = (os.environ.get("SDNFLOW_ELK_URL") or "http://127.0.0.1:9200").rstrip("/")
+    while True:
+        try:
+            alerts = []
+            search_after = None
+            for _ in range(10):
+                query = {
+                    "size": 100,
+                    "sort": [{"@timestamp": {"order": "asc"}}, {"_id": {"order": "asc"}}],
+                    "query": {"bool": {"filter": [
+                        {"term": {"event_type.keyword": "sdn_anomaly_alert"}},
+                        {"range": {"@timestamp": {"gte": "now-15m"}}},
+                    ]}},
+                }
+                if search_after is not None:
+                    query["search_after"] = search_after
+                response = requests.post(f"{elk}/sdnflowguard-events-*/_search", json=query, timeout=10)
+                response.raise_for_status()
+                hits = response.json().get("hits", {}).get("hits", [])
+                if not hits:
+                    break
+                for hit in hits:
+                    alerts.append(hit.get("_source") or {})
+                search_after = hits[-1].get("sort")
+                if len(hits) < 100 or not search_after:
+                    break
+            for alert in alerts:
+                _store_detector_alert(alert)
+            DETECTOR_STATUS["test_alerts_recorded"] = len({
+                alert.get("alert_key") for alert in alerts if alert.get("test_only") and alert.get("alert_key")
+            })
+            DETECTOR_STATUS["live_alerts_recorded"] = len({
+                alert.get("alert_key") for alert in alerts if not alert.get("test_only") and alert.get("alert_key")
+            })
+        except (requests.RequestException, ValueError, TypeError) as error:
+            DETECTOR_STATUS["last_error"] = str(error)
+        time.sleep(5)
+
+
+def _start_anomaly_detector():
+    if os.environ.get("SDNFLOW_DETECTOR_ENABLED", "false").lower() != "true":
+        return []
+    detector = threading.Thread(
+        target=run_continuous_monitor,
+        kwargs={
+            "threshold_pps": DETECTOR_STATUS["threshold_pps"],
+            "consecutive": DETECTOR_STATUS["consecutive_samples"],
+            "poll_seconds": int(os.environ.get("SDNFLOW_DETECTOR_POLL_SECONDS", "5")),
+            "on_alert": _store_detector_alert,
+            "status": DETECTOR_STATUS,
+        },
+        name="sdnflowguard-anomaly-detector",
+        daemon=True,
+    )
+    synchronizer = threading.Thread(
+        target=_sync_indexed_alerts,
+        name="sdnflowguard-alert-synchronizer",
+        daemon=True,
+    )
+    detector.start()
+    synchronizer.start()
+    return [detector, synchronizer]
+
+
+ANOMALY_WORKERS = _start_anomaly_detector()
 
 
 @app.route("/", methods=["GET"])
@@ -533,6 +769,12 @@ def get_report():
             source_ip=source_ip,
             initiation_source=initiation_source,
         )
+        report_data["operational_telemetry"] = {
+            "samples_analyzed": DETECTOR_STATUS.get("samples_analyzed", 0),
+            "last_analysis_utc": DETECTOR_STATUS.get("last_analysis_utc"),
+            "excluded_from_security_events": True,
+            "note": "Raw telemetry is monitored but is not counted as a security event.",
+        }
         return jsonify(report_data), 200
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -641,10 +883,10 @@ def fetch_logstash_pipeline_status():
 
 @app.route("/api/ignore", methods=["POST"])
 def ignore_event():
-    """Delete an event from the events table based on the source IP."""
-    authorized, auth_err = check_api_key(request.headers)
+    """Delete an event from the events table based on the source IP (fail-closed operator auth)."""
+    authorized, status_code, auth_err = require_operator_auth(request.headers)
     if not authorized:
-        return jsonify({"error": auth_err}), 401
+        return jsonify({"error": auth_err}), status_code
 
     data = request.get_json(silent=True) or {}
     source_ip = data.get("srcIp")
@@ -686,19 +928,47 @@ def fetch_anomalies():
         return jsonify({"error": "Internal error fetching anomalies.", "request_id": req_id}), 500
 
 
+@app.route("/api/detector-status", methods=["GET"])
+def detector_status():
+    """Expose live detector progress without classifying normal telemetry as an alert."""
+    status = dict(DETECTOR_STATUS)
+    status["state"] = "ACTIVE" if status.get("running") and not status.get("last_error") else "DEGRADED"
+    if status["state"] == "DEGRADED":
+        status["message"] = "Monitoring degraded - Checking collector and Elasticsearch connectivity"
+    elif not status.get("live_alerts_recorded"):
+        suffix = (
+            f" ({status.get('test_alerts_recorded', 0)} TEST validation events recorded)"
+            if status.get("test_alerts_recorded") else ""
+        )
+        status["message"] = "Monitoring active - No new anomalies detected" + suffix
+    else:
+        status["message"] = "Monitoring active - Live candidate events recorded"
+    status["collector"] = get_collector_status()
+    return jsonify({"data": status}), 200
+
+
+@app.route("/api/collector-status", methods=["GET"])
+def collector_status():
+    """Expose port telemetry collector health, retry queue utilization, and dropped-event counters."""
+    return jsonify({"data": get_collector_status()}), 200
+
+
 @app.route("/api/save-flows", methods=["POST"])
 def save_flow_data():
-    """Save flow data to the database by fetching from the ONOS controller."""
-    authorized, auth_err = check_api_key(request.headers)
+    """Fetch live flow rules from ONOS and reconcile non-destructively into SQLite history (fail-closed auth)."""
+    authorized, status_code, auth_err = require_operator_auth(request.headers)
     if not authorized:
-        return jsonify({"error": auth_err}), 401
+        return jsonify({"error": auth_err}), status_code
     try:
-        log_flows_to_database()
-        return jsonify({"message": "Flows fetched and saved successfully"}), 200
+        outcome = log_flows_to_database(reconcile_missing=True)
+        return jsonify({
+            "message": "Flows fetched and synchronized into SQLite history successfully",
+            "sync": outcome.get("sync"),
+        }), 200
     except Exception as exc:
         req_id = generate_request_id()
         logger.error("Save flows failed (%s): %s", req_id, exc)
-        return jsonify({"error": "Failed to fetch or save ONOS flows.", "request_id": req_id}), 502
+        return jsonify({"error": "Failed to fetch or synchronize ONOS flows.", "request_id": req_id}), 502
 
 
 @app.route("/api/live-flows", methods=["GET"])
@@ -782,22 +1052,131 @@ def get_live_port_stats():
 
 @app.route("/api/get-flows", methods=["GET"])
 def fetch_flow_data():
-    """Fetch all flow data from the database."""
+    """Fetch Stored Flow History with pagination, filters, sorting, and staleness metadata."""
     try:
-        flows = get_flows()
-        return jsonify({"data": flows}), 200
+        page = int(request.args.get("page", "1"))
+        page_size = int(request.args.get("page_size", "100"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "page and page_size must be integers"}), 400
+
+    try:
+        result = query_flows(
+            page=page,
+            page_size=page_size,
+            device_id=request.args.get("device_id"),
+            state=request.args.get("state"),
+            lifecycle_state=request.args.get("lifecycle_state"),
+            app_id=request.args.get("app_id"),
+            search=request.args.get("search"),
+            sort_by=request.args.get("sort_by", "last_seen_utc"),
+            sort_dir=request.args.get("sort_dir", "desc"),
+        )
+        return jsonify(result), 200
     except Exception as exc:
         req_id = generate_request_id()
         logger.error("Fetch flows failed (%s): %s", req_id, exc)
         return jsonify({"error": "Internal error fetching stored flows.", "request_id": req_id}), 500
 
 
+@app.route("/api/flows/retention-preview", methods=["POST"])
+def flows_retention_preview():
+    """Preview stored flow history records matching a deletion/retention policy without mutating SQLite."""
+    data = request.get_json(silent=True) or {}
+    try:
+        older_days = int(data["older_than_days"]) if data.get("older_than_days") not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "older_than_days must be a non-negative integer"}), 400
+    try:
+        preview = preview_flow_deletion(
+            flow_keys=data.get("flow_keys"),
+            start_utc=data.get("start_utc"),
+            end_utc=data.get("end_utc"),
+            older_than_days=older_days,
+            lifecycle_state=data.get("lifecycle_state"),
+        )
+        return jsonify(preview), 200
+    except Exception as exc:
+        req_id = generate_request_id()
+        logger.error("Flow retention preview failed (%s): %s", req_id, exc)
+        return jsonify({"error": "Failed to preview flow retention scope.", "request_id": req_id}), 500
+
+
+@app.route("/api/flows", methods=["DELETE"])
+@app.route("/api/flows/delete", methods=["POST"])
+def delete_stored_flows():
+    """Authorized deletion of SQLite flow history with tombstones and audit trail (fail-closed, never touches ONOS)."""
+    authorized, status_code, auth_err = require_operator_auth(request.headers)
+    if not authorized:
+        return jsonify({"error": auth_err}), status_code
+
+    data = request.get_json(silent=True) or {}
+    if data.get("confirm") is not True:
+        return jsonify({"error": "Explicit confirm=true is required to delete stored flow history."}), 400
+
+    try:
+        older_days = int(data["older_than_days"]) if data.get("older_than_days") not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "older_than_days must be a non-negative integer"}), 400
+
+    try:
+        outcome = delete_flow_history(
+            flow_keys=data.get("flow_keys"),
+            start_utc=data.get("start_utc"),
+            end_utc=data.get("end_utc"),
+            older_than_days=older_days,
+            lifecycle_state=data.get("lifecycle_state"),
+            deleted_by="AuthenticatedOperator",
+            reason=str(data.get("reason") or "Operator requested SQLite flow history deletion"),
+        )
+        return jsonify({"message": f"Deleted {outcome['deleted_count']} stored flow record(s) with audit trail.", **outcome}), 200
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        req_id = generate_request_id()
+        logger.error("Delete flow history failed (%s): %s", req_id, exc)
+        return jsonify({"error": "Internal error deleting stored flow history.", "request_id": req_id}), 500
+
+
+@app.route("/api/elk/search", methods=["POST"])
+def elk_telemetry_search():
+    """Search Elasticsearch telemetry by IP, MAC, switch, port, event_type, correlation_id, or time range."""
+    data = request.get_json(silent=True) or {}
+    ip_address = data.get("ip_address")
+    if ip_address:
+        try:
+            validate_ip_input(ip_address, "ip_address")
+        except ValidationError as exc:
+            return jsonify({"error": exc.message}), 400
+
+    elk_host, auth = _resolve_elk_url_and_auth()
+    username = auth[0] if auth else ""
+    password = auth[1] if auth else ""
+
+    result = search_sdn_telemetry(
+        elk_host,
+        username,
+        password,
+        ip_address=ip_address,
+        mac_address=data.get("mac_address"),
+        switch_id=data.get("switch_id"),
+        port_number=data.get("port_number"),
+        event_type=data.get("event_type"),
+        correlation_id=data.get("correlation_id"),
+        start_utc=data.get("start_utc"),
+        end_utc=data.get("end_utc"),
+        limit=data.get("limit", 50),
+        include_topology_fallback=bool(data.get("include_topology_fallback", True)),
+    )
+    http_code = 503 if result.get("status") == "OFFLINE" else (502 if result.get("status") == "QUERY_ERROR" else 200)
+    return jsonify(result), http_code
+
+
 @app.route("/api/save-settings", methods=["POST"])
 def save_system_settings():
-    """Save system settings with input validation."""
-    authorized, auth_err = check_api_key(request.headers)
+    """Save system settings with fail-closed operator authentication and input validation."""
+    authorized, status_code, auth_err = require_operator_auth(request.headers)
     if not authorized:
-        return jsonify({"error": auth_err}), 401
+        return jsonify({"error": auth_err}), status_code
 
     settings_payload = request.get_json(silent=True)
     if not isinstance(settings_payload, dict) or not settings_payload:
@@ -1006,7 +1385,8 @@ def apply_rate_limit():
     data = request.get_json(silent=True) or {}
     host_ip = data.get("hostIp")
     rate_limit_bps = data.get("rateLimitBps")
-    admin_or_automated = data.get("adminOrAutomated", "Admin")
+    # Never trust client-supplied adminOrAutomated flag on HTTP operator endpoint
+    admin_or_automated = "Admin"
 
     if not all([host_ip, rate_limit_bps]):
         return jsonify({"error": "Missing required parameters"}), 400
@@ -1162,6 +1542,12 @@ def unblock():
         return jsonify({"error": exc.message}), 400
 
     operator_auth = is_operator_authenticated(request.headers)
+    if data.get("dry_run") is False and not operator_auth:
+        return jsonify({
+            "error": "Authenticated operator credentials (X-SDNFlow-API-Key) are required for live unblock.",
+            "status": "APPROVAL_REQUIRED",
+            "executed": False,
+        }), 403
     result = unblock_ip(
         src_ip=src_ip,
         dst_ip=dst_ip,

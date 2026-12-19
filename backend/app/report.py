@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+import os
+import re
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -9,44 +11,35 @@ except ImportError:
 
 DEFAULT_TIMEZONE = "Asia/Ho_Chi_Minh (UTC+07:00)"
 DEFAULT_TIME_RANGE = "last_30d"
+try:
+    from zoneinfo import ZoneInfo
+    VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+except (ImportError, KeyError):
+    VIETNAM_TZ = timezone(timedelta(hours=7), name="Asia/Ho_Chi_Minh")
 
 
 def _get_current_vn_time() -> datetime:
     """Get current wall-clock time in project timezone Asia/Ho_Chi_Minh (UTC+07:00)."""
-    try:
-        import zoneinfo
-
-        tz_vn = zoneinfo.ZoneInfo("Asia/Ho_Chi_Minh")
-        return datetime.now(tz_vn).replace(tzinfo=None)
-    except Exception:
-        utc_now = datetime.now(timezone.utc)
-        return (utc_now + timedelta(hours=7)).replace(tzinfo=None)
+    return datetime.now(VIETNAM_TZ).replace(tzinfo=None)
 
 
 def _parse_timestamp(ts_value: Optional[str]) -> datetime:
-    """Parse various timestamp string representations into a datetime object."""
+    """Convert stored UTC instants to Vietnam wall time for local report filters.
+
+    SQLite CURRENT_TIMESTAMP historically generated naive UTC, never local time.
+    Aware ISO timestamps keep their offset; conversion happens only here.
+    """
     if isinstance(ts_value, datetime):
-        return ts_value
-    raw = str(ts_value or "").strip()
-    if not raw:
-        return datetime(1970, 1, 1)
-    if raw.endswith("Z"):
-        raw = raw[:-1]
-    for fmt in (
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%d",
-    ):
+        parsed = ts_value
+    else:
+        raw = re.sub(r"(\.\d{6})\d+", r"\1", str(ts_value or "").strip().replace("Z", "+00:00"))
         try:
-            return datetime.strptime(raw, fmt)
+            parsed = datetime.fromisoformat(raw)
         except ValueError:
-            continue
-    try:
-        return datetime.fromisoformat(raw)
-    except ValueError:
-        return datetime(1970, 1, 1)
+            return datetime(1970, 1, 1)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(VIETNAM_TZ).replace(tzinfo=None)
 
 
 def _parse_boundary(date_val: Optional[str], is_end: bool = False) -> Optional[datetime]:
@@ -54,7 +47,7 @@ def _parse_boundary(date_val: Optional[str], is_end: bool = False) -> Optional[d
     if not date_val:
         return None
     if isinstance(date_val, datetime):
-        return date_val
+        return date_val.astimezone(VIETNAM_TZ).replace(tzinfo=None) if date_val.tzinfo else date_val
     raw = str(date_val).strip()
     if not raw or raw.upper() in ("ALL", "ALL_TIME", "NONE"):
         return None
@@ -76,7 +69,11 @@ def _parse_boundary(date_val: Optional[str], is_end: bool = False) -> Optional[d
             return dt.replace(second=0, microsecond=0)
         except ValueError:
             pass
-    return _parse_timestamp(raw)
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("Invalid report date boundary; use ISO 8601.") from exc
+    return parsed.astimezone(VIETNAM_TZ).replace(tzinfo=None) if parsed.tzinfo else parsed
 
 
 def resolve_time_range(
@@ -91,9 +88,15 @@ def resolve_time_range(
     """
     if now is None:
         now = _get_current_vn_time()
+    elif now.tzinfo:
+        now = now.astimezone(VIETNAM_TZ).replace(tzinfo=None)
 
     tr = (time_range or "").strip().lower()
 
+    if tr in ("last_15m", "15m", "last_1h", "1h", "today"):
+        start = (now.replace(hour=0, minute=0, second=0, microsecond=0)
+                 if tr == "today" else now - timedelta(minutes=15 if tr in ("last_15m", "15m") else 60))
+        return start, now, f"{tr} ({start:%d/%m/%Y %H:%M:%S} to {now:%d/%m/%Y %H:%M:%S}) UTC+7"
     if tr in ("last_24h", "24h", "1d"):
         start = now - timedelta(hours=24)
         end = now
@@ -150,329 +153,107 @@ def resolve_time_range(
         return start, end, label
 
 
-def _escape_pdf_text(text: object) -> str:
-    """Sanitize and escape string for PDF PostScript text commands."""
-    raw = str(text if text is not None else "")
-    cleaned = raw.encode("ascii", errors="replace").decode("ascii")
-    return cleaned.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-
-
-def _format_cell_text(text: object, max_len: int) -> str:
-    """Format and truncate text safely with ellipsis for PDF cell drawing."""
-    s = str(text if text is not None else "N/A").strip()
-    if len(s) > max_len:
-        s = s[: max_len - 3] + "..."
-    return _escape_pdf_text(s)
-
-
 def _build_enterprise_a4_pdf_bytes(
-    report_type: str,
-    metadata: Dict[str, str],
-    rows: List[Dict[str, object]],
+    report_type: str, metadata: Dict[str, str], rows: List[Dict[str, object]],
 ) -> bytes:
-    """
-    Generate an enterprise SOC multi-page A4 PDF-1.4 report using pure Python.
-    Dimensions: A4 standard (595.0 pt x 842.0 pt).
-    Margins: Left 36.0 pt, Right 559.0 pt (usable width = 523.0 pt).
-    """
-    is_anomalies = report_type == "anomalies"
-    dataset_title = (
-        "Security Events & Anomaly Reports"
-        if is_anomalies
-        else "Defense Intervention & Audit Logs"
-    )
-    period_str = metadata.get("display_period", "Last 30 Days")
-    gen_time_str = metadata.get(
-        "generated_at",
-        f"{_get_current_vn_time().strftime('%Y-%m-%d %H:%M:%S')} UTC+07:00",
-    )
-    rec_count_str = f"{len(rows)} matching record(s)"
-    filters_applied = metadata.get("filters_applied", "None (All Severities / Actions)")
+    """Render a paginated A4 audit report with embedded Vietnamese Unicode fonts."""
+    import io
+    from pathlib import Path
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, LongTable, TableStyle
 
-    # Columns configuration tailored for A4 width (523 pt total)
-    if is_anomalies:
-        columns: List[Tuple[str, float, str, int]] = [
-            ("#", 24.0, "_index", 4),
-            ("Detection Time", 105.0, "timestamp", 19),
-            ("Source IP", 75.0, "source_ip", 15),
-            ("Destination IP", 75.0, "destination_ip", 15),
-            ("Event Type", 120.0, "event", 22),
-            ("Score", 38.0, "score", 6),
-            ("Severity", 48.0, "severity", 8),
-            ("Sensor", 38.0, "source", 8),
-        ]
+    font_candidates = (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+    )
+    font_path = next((path for path in font_candidates if path.is_file()), None)
+    if font_path is None:
+        raise RuntimeError("PDF export requires a Vietnamese Unicode font (DejaVu Sans or Arial).")
+    font_name = "SDNFlowGuardUnicode"
+    if font_name not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
+    body = ParagraphStyle("AuditCell", fontName=font_name, fontSize=7, leading=10, wordWrap="CJK")
+    heading = ParagraphStyle("AuditTitle", parent=body, fontSize=14, leading=19, textColor=colors.HexColor("#102a43"))
+    def paragraph(value, style=body):
+        return Paragraph(escape(str(value if value is not None else "N/A")), style)
+
+    title = "Security Events & Anomaly Reports" if report_type == "anomalies" else "Defense Decisions & Audit Logs"
+    story = [paragraph("SDNFlowGuard - " + title, heading), Spacer(1, 12)]
+    for label, value in (
+        ("Time Range", metadata.get("display_period")),
+        ("Timezone", DEFAULT_TIMEZONE),
+        ("Generated At", metadata.get("generated_at")),
+        ("Total Records", len(rows)),
+        ("Filters", metadata.get("filters_applied", "None")),
+        ("Dataset Scope", "Security events only; raw telemetry samples are excluded." if report_type == "anomalies" else "Defense decisions only; raw telemetry samples are excluded."),
+        ("Execution", "Each record retains its recorded outcome. DRY_RUN does not change the dataplane."),
+    ):
+        story.extend([paragraph(f"{label}: {value}"), Spacer(1, 4)])
+    story.append(Spacer(1, 12))
+    if report_type == "anomalies":
+        columns = [("Time (UTC+7)", "timestamp", 96), ("Class", "provenance", 48),
+                   ("Source IP", "source_ip", 62), ("Destination", "destination_ip", 62),
+                   ("Event", "event", 138), ("Score", "score", 33),
+                   ("Severity", "severity", 42), ("Sensor", "source", 42)]
     else:
-        columns = [
-            ("#", 24.0, "_index", 4),
-            ("Timestamp", 105.0, "timestamp", 19),
-            ("Action Type", 60.0, "action_type", 11),
-            ("Target IP", 75.0, "source_ip", 15),
-            ("Initiation", 60.0, "initiation_source", 11),
-            ("Mode", 55.0, "enforcement_mode_short", 10),
-            ("Policy Basis / Reason", 144.0, "reason", 28),
-        ]
-
-    # Calculate pagination for A4 height (842 pt)
-    rows_page_1 = 26
-    rows_subsequent = 36
-
-    if not rows:
-        pages_data = [[]]
+        columns = [("Time (UTC+7)", "timestamp", 100), ("Action", "action_type", 72),
+                   ("Target IP", "source_ip", 65), ("Initiation", "initiation_source", 57),
+                   ("Outcome", "enforcement_mode_short", 70), ("Policy Basis / Reason", "reason", 159)]
+    if rows:
+        table_rows = [[paragraph(label) for label, _, _ in columns]]
+        table_rows.extend([[paragraph(row.get(key)) for _, key, _ in columns] for row in rows])
+        table = LongTable(table_rows, colWidths=[width for _, _, width in columns], repeatRows=1, hAlign="LEFT")
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#dce7f2")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f3f6fa")]),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#ccd6e0")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        story.append(table)
     else:
-        pages_data = []
-        p1 = rows[:rows_page_1]
-        pages_data.append(p1)
-        remaining = rows[rows_page_1:]
-        while remaining:
-            pages_data.append(remaining[:rows_subsequent])
-            remaining = remaining[rows_subsequent:]
+        story.append(paragraph("NO AUDIT RECORDS MATCHING ACTIVE FILTERS IN THIS WINDOW"))
 
-    total_pages = len(pages_data)
-    page_streams: List[bytes] = []
+    def footer(canvas, doc):
+        canvas.setFont(font_name, 7)
+        canvas.drawString(36, 25, "SDNFlowGuard | Vietnam Time (UTC+7)")
+        canvas.drawRightString(559, 25, f"Page {doc.page}")
 
-    global_row_index = 1
-    for page_num, page_rows in enumerate(pages_data, start=1):
-        cmds: List[str] = []
+    output = io.BytesIO()
+    document = SimpleDocTemplate(output, pagesize=(595, 842), leftMargin=36, rightMargin=36,
+                                 topMargin=36, bottomMargin=45, pageCompression=0, pdfVersion=(1, 4))
+    document.build(story, onFirstPage=footer, onLaterPages=footer)
+    return output.getvalue()
 
-        # Top Header Banner across all pages (A4 width: 36 to 559)
-        cmds.append("0.039 0.145 0.251 rg")
-        cmds.append("36 786 523 36 re f")
-        cmds.append(
-            f"BT /F2 11 Tf 1 1 1 rg 48 805 Td ({_escape_pdf_text('SDNFLOWGUARD SOC AUDIT CENTER')}) Tj ET"
-        )
-        cmds.append(
-            f"BT /F1 7 Tf 0.565 0.804 0.957 rg 48 793 Td ({_escape_pdf_text('ENTERPRISE SDN SECURITY OPERATIONS & DECISION AUDIT REPORT')}) Tj ET"
-        )
-        cmds.append(
-            f"BT /F2 8 Tf 1 1 1 rg 460 799 Td ({_escape_pdf_text('AUDIT REPORT')}) Tj ET"
-        )
 
-        if page_num == 1:
-            # Document Title & Academic Reference
-            cmds.append(
-                f"BT /F2 13 Tf 0.059 0.090 0.165 rg 36 764 Td ({_escape_pdf_text('SDNFlowGuard - Security Reports & Audit Center')}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F1 7.5 Tf 0.392 0.455 0.545 rg 36 751 Td ({_escape_pdf_text('Hoc phan: Chuyen de - He thong mang va Bao mat | Enterprise SOC Monitoring')}) Tj ET"
-            )
-
-            # Metadata Summary Grid (Boxed 2-column)
-            cmds.append("0.973 0.980 0.988 rg 0.796 0.835 0.882 RG 0.75 w")
-            cmds.append("36 658 523 80 re B")
-            cmds.append("0.796 0.835 0.882 RG 0.5 w")
-            cmds.append("297 658 m 297 738 l s")
-
-            # Left Column Metadata
-            cmds.append(
-                f"BT /F2 7.5 Tf 0.059 0.090 0.165 rg 46 722 Td (Report Dataset: ) Tj /F1 7.5 Tf 0.2 0.25 0.3 rg ({_escape_pdf_text(dataset_title)}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F2 7.5 Tf 0.059 0.090 0.165 rg 46 706 Td (Time Range: ) Tj /F1 7.5 Tf 0.2 0.25 0.3 rg ({_escape_pdf_text(period_str)}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F2 7.5 Tf 0.059 0.090 0.165 rg 46 690 Td (Timezone: ) Tj /F1 7.5 Tf 0.2 0.25 0.3 rg ({_escape_pdf_text(DEFAULT_TIMEZONE)}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F2 7.5 Tf 0.059 0.090 0.165 rg 46 674 Td (Data Source: ) Tj /F1 7.5 Tf 0.2 0.25 0.3 rg (SQLite Audit Repository (sdnflowguard.db)) Tj ET"
-            )
-
-            # Right Column Metadata
-            cmds.append(
-                f"BT /F2 7.5 Tf 0.059 0.090 0.165 rg 307 722 Td (Generated At: ) Tj /F1 7.5 Tf 0.2 0.25 0.3 rg ({_escape_pdf_text(gen_time_str)}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F2 7.5 Tf 0.059 0.090 0.165 rg 307 706 Td (Operating Mode: ) Tj /F1 7.5 Tf 0.2 0.25 0.3 rg (DRY_RUN (Simulated Observation & Policy Staging)) Tj ET"
-            )
-            cmds.append(
-                f"BT /F2 7.5 Tf 0.059 0.090 0.165 rg 307 690 Td (Total Records: ) Tj /F1 7.5 Tf 0.2 0.25 0.3 rg ({_escape_pdf_text(rec_count_str)}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F2 7.5 Tf 0.059 0.090 0.165 rg 307 674 Td (Filters Applied: ) Tj /F1 7.5 Tf 0.2 0.25 0.3 rg ({_escape_pdf_text(filters_applied)}) Tj ET"
-            )
-
-            current_y = 632.0
-        else:
-            # Subsequent pages header
-            cmds.append(
-                f"BT /F2 9 Tf 0.059 0.090 0.165 rg 36 764 Td ({_escape_pdf_text(dataset_title)} - (Continued)) Tj ET"
-            )
-            current_y = 746.0
-
-        if not rows and page_num == 1:
-            # Informative Empty State Box (Neutral SOC Telemetry Notification)
-            cmds.append("0.965 0.973 0.984 rg 0.796 0.835 0.882 RG 0.75 w")
-            cmds.append("36 548 523 72 re B")
-            cmds.append(
-                f"BT /F2 9 Tf 0.059 0.090 0.165 rg 48 602 Td ({_escape_pdf_text('STATUS: NO AUDIT RECORDS MATCHING ACTIVE FILTERS IN THIS WINDOW')}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F1 7.5 Tf 0.2 0.25 0.3 rg 48 587 Td ({_escape_pdf_text('Selected Time Range: ' + period_str + ' (' + DEFAULT_TIMEZONE + ')')}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F1 7.5 Tf 0.2 0.25 0.3 rg 48 572 Td ({_escape_pdf_text('No telemetry events or defense decisions matched the applied criteria during this specific window.')}) Tj ET"
-            )
-            cmds.append(
-                f"BT /F1 7 Tf 0.392 0.455 0.545 rg 48 557 Td ({_escape_pdf_text('Note: This represents sensor quiescence, not an absence of network monitoring or detection coverage.')}) Tj ET"
-            )
-        else:
-            # Table Header Row
-            cmds.append("0.118 0.161 0.231 rg")
-            cmds.append(f"36 {current_y - 18:.1f} 523 18 re f")
-            col_x = 36.0
-            for header, width, _, _ in columns:
-                cmds.append(
-                    f"BT /F2 7 Tf 1 1 1 rg {col_x + 3.0:.1f} {current_y - 12.5:.1f} Td ({_escape_pdf_text(header)}) Tj ET"
-                )
-                col_x += width
-
-            current_y -= 18.0
-
-            # Table Data Rows
-            for row_data in page_rows:
-                # Zebra shading
-                if global_row_index % 2 == 0:
-                    cmds.append("0.965 0.973 0.984 rg")
-                    cmds.append(f"36 {current_y - 15:.1f} 523 15 re f")
-
-                # Bottom cell border
-                cmds.append("0.886 0.910 0.941 RG 0.3 w")
-                cmds.append(f"36 {current_y - 15:.1f} m 559 {current_y - 15:.1f} l s")
-
-                col_x = 36.0
-                for _, width, key, max_chars in columns:
-                    if key == "_index":
-                        val_str = str(global_row_index)
-                    else:
-                        val_str = _format_cell_text(row_data.get(key), max_chars)
-
-                    # Highlight scores and severity
-                    if key == "score":
-                        try:
-                            score_num = int(row_data.get("score") or 0)
-                            if score_num >= 70:
-                                text_color = "0.792 0.149 0.149"
-                            elif score_num >= 40:
-                                text_color = "0.851 0.463 0.024"
-                            else:
-                                text_color = "0.086 0.627 0.365"
-                        except (ValueError, TypeError):
-                            text_color = "0.2 0.25 0.3"
-                        cmds.append(
-                            f"BT /F2 7 Tf {text_color} rg {col_x + 3.0:.1f} {current_y - 11.0:.1f} Td ({val_str}) Tj ET"
-                        )
-                    elif key == "severity":
-                        sev_str = str(row_data.get("severity") or "").upper()
-                        if "CRITICAL" in sev_str or "HIGH" in sev_str:
-                            cmds.append(
-                                f"BT /F2 6.5 Tf 0.792 0.149 0.149 rg {col_x + 3.0:.1f} {current_y - 11.0:.1f} Td ({val_str}) Tj ET"
-                            )
-                        elif "MEDIUM" in sev_str:
-                            cmds.append(
-                                f"BT /F2 6.5 Tf 0.851 0.463 0.024 rg {col_x + 3.0:.1f} {current_y - 11.0:.1f} Td ({val_str}) Tj ET"
-                            )
-                        else:
-                            cmds.append(
-                                f"BT /F1 6.5 Tf 0.086 0.627 0.365 rg {col_x + 3.0:.1f} {current_y - 11.0:.1f} Td ({val_str}) Tj ET"
-                            )
-                    elif key in ("action_type", "enforcement_mode_short"):
-                        cmds.append(
-                            f"BT /F2 6.5 Tf 0.118 0.161 0.231 rg {col_x + 3.0:.1f} {current_y - 11.0:.1f} Td ({val_str}) Tj ET"
-                        )
-                    else:
-                        cmds.append(
-                            f"BT /F1 7 Tf 0.118 0.161 0.231 rg {col_x + 3.0:.1f} {current_y - 11.0:.1f} Td ({val_str}) Tj ET"
-                        )
-
-                    col_x += width
-
-                global_row_index += 1
-                current_y -= 15.0
-
-        # Footer on each page (A4 bottom)
-        cmds.append("0.796 0.835 0.882 RG 0.5 w")
-        cmds.append("36 38 m 559 38 l s")
-        cmds.append(
-            f"BT /F1 6.5 Tf 0.392 0.455 0.545 rg 36 26 Td ({_escape_pdf_text('SDNFlowGuard SOC Reporting & Audit Center | Network Systems & Security')}) Tj ET"
-        )
-        cmds.append(
-            f"BT /F2 6.5 Tf 0.118 0.161 0.231 rg 508 26 Td ({_escape_pdf_text(f'Page {page_num} of {total_pages}')}) Tj ET"
-        )
-
-        stream_data = "\n".join(cmds).encode("ascii")
-        page_streams.append(stream_data)
-
-    # Assemble A4 PDF-1.4 objects (595 x 842 pt)
-    objects: List[bytes] = []
-
-    # Obj 1: Catalog
-    objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
-
-    # Obj 2: Pages dictionary
-    kids_refs = " ".join(f"{3 + 2 * i} 0 R" for i in range(total_pages))
-    objects.append(
-        f"2 0 obj\n<< /Type /Pages /Kids [{kids_refs}] /Count {total_pages} >>\nendobj\n".encode(
-            "ascii"
-        )
-    )
-
-    font1_obj_num = 3 + 2 * total_pages
-    font2_obj_num = 4 + 2 * total_pages
-
-    # Page and Content objects
-    for i in range(total_pages):
-        page_obj_num = 3 + 2 * i
-        content_obj_num = 4 + 2 * i
-        stream_bytes = page_streams[i]
-
-        page_dict = (
-            f"{page_obj_num} 0 obj\n"
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
-            f"/Contents {content_obj_num} 0 R "
-            f"/Resources << /Font << /F1 {font1_obj_num} 0 R /F2 {font2_obj_num} 0 R >> >> >>\n"
-            f"endobj\n"
-        ).encode("ascii")
-        objects.append(page_dict)
-
-        content_obj = (
-            f"{content_obj_num} 0 obj\n"
-            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
-            + stream_bytes
-            + b"\nendstream\nendobj\n"
-        )
-        objects.append(content_obj)
-
-    # Font objects
-    objects.append(
-        f"{font1_obj_num} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".encode(
-            "ascii"
-        )
-    )
-    objects.append(
-        f"{font2_obj_num} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n".encode(
-            "ascii"
-        )
-    )
-
-    # Strict xref table and trailer
-    pdf_bytes = bytearray(b"%PDF-1.4\n")
-    offsets = []
-    for obj in objects:
-        offsets.append(len(pdf_bytes))
-        pdf_bytes.extend(obj)
-
-    xref_offset = len(pdf_bytes)
-    num_total_entries = len(objects) + 1
-    pdf_bytes.extend(f"xref\n0 {num_total_entries}\n".encode("ascii"))
-    pdf_bytes.extend(b"0000000000 65535 f \n")
-    for off in offsets:
-        pdf_bytes.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-
-    pdf_bytes.extend(
-        f"trailer\n<< /Size {num_total_entries} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode(
-            "ascii"
-        )
-    )
-    return bytes(pdf_bytes)
+def _action_outcome(item):
+    """Use persisted evidence; unlabelled historical requests are not proof of execution."""
+    text = f"{item.get('action_type', '')} {item.get('reason', '')}".upper()
+    if "REJECTED" in text:
+        return "REJECTED"
+    if "ROLLBACK_SKIPPED" in text or "RULE_NOT_FOUND" in text:
+        return "SKIPPED"
+    if "FAILED" in text or "VALIDATION_ERROR" in text or "CONTROLLER_UNAVAILABLE" in text:
+        return "FAILED"
+    if "APPROVAL_REQUIRED" in text:
+        return "APPROVAL_REQUIRED"
+    if "DRY_RUN" in text or "DRY RUN" in text or "SIMULATED" in text:
+        return "DRY_RUN"
+    if (
+        "RULE_INSTALLED" in text
+        or "RULE_ALREADY_INSTALLED" in text
+        or "RULE_APPLIED" in text
+        or "ENFORCED" in text
+        or "ROLLBACK_VERIFIED" in text
+        or "ROLLBACK_COMPLETED" in text
+    ):
+        return "VERIFIED"
+    return "UNVERIFIED"
 
 
 class ReportGenerator:
@@ -542,8 +323,9 @@ class ReportGenerator:
             if end_bound and ts > end_bound:
                 continue
             defense_decisions += 1
-            # In DRY_RUN operational mode, actions are evaluated by Safety Gate and staged/simulated
-            simulated_actions += 1
+            outcome = _action_outcome(item)
+            simulated_actions += int(outcome == "DRY_RUN")
+            enforced_actions += int(outcome == "VERIFIED")
 
         return {
             "security_events": sec_events,
@@ -641,6 +423,8 @@ class ReportGenerator:
                         continue
                     elif target_sev == "low" and score_val >= 40:
                         continue
+                    elif target_sev == "critical" and score_val < 85:
+                        continue
 
                 # Check IP filter
                 if target_ip:
@@ -650,11 +434,12 @@ class ReportGenerator:
                         continue
 
                 # Provenance tag
-                src_val = str(item.get("source") or "")
-                if src_val.lower() in ("test", "fixture"):
-                    enriched["provenance"] = "HISTORICAL_FIXTURE"
+                explicit_provenance = str(item.get("provenance") or "").upper()
+                if explicit_provenance in ("LIVE", "HISTORICAL", "SAMPLE", "TEST"):
+                    enriched["provenance"] = explicit_provenance
                 else:
-                    enriched["provenance"] = "OBSERVED_TELEMETRY"
+                    src_val = str(item.get("source") or "").lower()
+                    enriched["provenance"] = "TEST" if src_val in ("test", "fixture") else "HISTORICAL"
 
                 enriched["destination_ip"] = item.get("destination_ip") or "0.0.0.0"
 
@@ -666,7 +451,10 @@ class ReportGenerator:
 
                 # Filter by action type
                 if target_act and target_act != "all":
-                    if target_act not in act_lower:
+                    action_name = act_lower.split(" [", 1)[0].strip()
+                    if target_act == "rollback":
+                        action_name = "rollback" if action_name in ("rollback", "unblock") else action_name
+                    if target_act != action_name:
                         continue
 
                 # Filter by initiation source
@@ -682,23 +470,28 @@ class ReportGenerator:
                         continue
 
                 enriched["initiation_source"] = init_src
-                enriched["enforcement_mode"] = "DRY_RUN (SIMULATED)"
-                enriched["enforcement_mode_short"] = "DRY_RUN"
-                enriched["enforcement_status"] = "STAGED_POLICY"
+                outcome = _action_outcome(item)
+                enriched["enforcement_mode"] = "DRY_RUN (SIMULATED)" if outcome == "DRY_RUN" else outcome
+                enriched["enforcement_mode_short"] = outcome
+                enriched["enforcement_status"] = outcome
 
             filtered_data.append(enriched)
 
         # 3. Calculate KPI summary across the active time window
         kpi_stats = self.get_kpi_summary(start_bound, end_bound)
+        if not is_anomalies:
+            kpi_stats["defense_decisions"] = len(filtered_data)
+            kpi_stats["simulated_actions"] = sum(_action_outcome(item) == "DRY_RUN" for item in filtered_data)
+            kpi_stats["enforced_actions"] = sum(_action_outcome(item) == "VERIFIED" for item in filtered_data)
 
         return {
             "report_type": report_type,
             "time_range": time_range or "last_30d",
-            "start_date": start_bound.isoformat() if start_bound else None,
-            "end_date": end_bound.isoformat() if end_bound else None,
+            "start_date": start_bound.replace(tzinfo=VIETNAM_TZ).astimezone(timezone.utc).isoformat() if start_bound else None,
+            "end_date": end_bound.replace(tzinfo=VIETNAM_TZ).astimezone(timezone.utc).isoformat() if end_bound else None,
             "display_period": display_period,
             "timezone": DEFAULT_TIMEZONE,
-            "defense_mode": "DRY_RUN",
+            "defense_mode": (os.environ.get("SDNFLOW_DEFENSE_MODE") or "DRY_RUN").strip().upper() or "DRY_RUN",
             "total_records": len(filtered_data),
             "filters_applied": ", ".join(filter_descriptions) if filter_descriptions else "None (All Criteria)",
             "kpi": {
@@ -736,9 +529,10 @@ class ReportGenerator:
         metadata = {
             "display_period": str(report_json.get("display_period", "")),
             "timezone": str(report_json.get("timezone", DEFAULT_TIMEZONE)),
-            "generated_at": f"{_get_current_vn_time().strftime('%Y-%m-%d %H:%M:%S')} UTC+07:00",
+            "generated_at": f"{_get_current_vn_time().strftime('%d/%m/%Y %H:%M:%S')} UTC+7",
             "defense_mode": str(report_json.get("defense_mode", "DRY_RUN")),
             "filters_applied": str(report_json.get("filters_applied", "None")),
         }
-        rows = report_json.get("data") or []
+        rows = [dict(row, timestamp=_parse_timestamp(row.get("timestamp")).strftime("%d/%m/%Y %H:%M:%S"))
+                for row in (report_json.get("data") or [])]
         return _build_enterprise_a4_pdf_bytes(report_type, metadata, rows)

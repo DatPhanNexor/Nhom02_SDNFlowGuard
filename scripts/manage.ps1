@@ -42,6 +42,15 @@ if (-not (Test-Path $ComposeFile)) {
     $ComposeFile = Join-Path $ProjectRoot "infrastructure\compose.yaml"
 }
 
+# Docker Desktop may expose only the WSL CLI on some installations.
+if (-not (Get-Command "docker" -ErrorAction SilentlyContinue)) {
+    $wslDocker = & wsl.exe -e sh -lc "command -v docker" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $wslDocker) {
+        $ComposeFile = (& wsl.exe -e wslpath -a $ComposeFile 2>$null).Trim()
+        function docker { & wsl.exe -e docker @args }
+    }
+}
+
 Write-Host "======================================================================" -ForegroundColor Cyan
 Write-Host "   SDNFlowGuard: Unified Stack Manager                               " -ForegroundColor Cyan
 Write-Host "   Department of Information Technology - UTH University (2026)      " -ForegroundColor Cyan
@@ -209,9 +218,11 @@ switch ($Action) {
 
         # 3. Docker CLI & Compose Check
         $DockerCmd = Get-Command "docker" -ErrorAction SilentlyContinue
+        $dockerAvailable = $false
         if ($DockerCmd) {
             $DockerInfo = & docker info 2>&1
             if ($LASTEXITCODE -eq 0) {
+                $dockerAvailable = $true
                 Write-Host "  [PASS] Docker Engine is running" -ForegroundColor Green
             } else {
                 Write-Host "  [WARN] Docker Desktop is stopped or unreachable" -ForegroundColor Yellow
@@ -223,7 +234,10 @@ switch ($Action) {
         }
 
         # 4. Port probing
-        $runningContainers = @(& docker compose -f $ComposeFile ps --filter "status=running" --format "{{.Name}}" 2>$null)
+        $runningContainers = @()
+        if ($dockerAvailable) {
+            $runningContainers = @(& docker compose -f $ComposeFile ps --filter "status=running" --format "{{.Name}}" 2>$null)
+        }
         $kibanaRunning = $runningContainers -contains "sdnflowguard-kibana"
 
         $Ports = @(
@@ -240,8 +254,8 @@ switch ($Action) {
             $listening = Get-NetTCPConnection -LocalPort $item.Port -State Listen -ErrorAction SilentlyContinue
             if ($listening) {
                 Write-Host ("  [ONLINE]   Port {0,-5} ({1})" -f $item.Port, $item.Service) -ForegroundColor Green
-            } elseif ($item.Port -eq 5601 -and -not $kibanaRunning) {
-                Write-Host ("  [SKIPPED]  Port {0,-5} ({1} - 5-Service Mode Active)" -f $item.Port, $item.Service) -ForegroundColor DarkYellow
+            } elseif ($item.Port -eq 5601 -and $dockerAvailable -and -not $kibanaRunning) {
+                Write-Host ("  [SKIPPED]  Port {0,-5} ({1} - container not running)" -f $item.Port, $item.Service) -ForegroundColor DarkYellow
             } else {
                 if ($item.Required) {
                     Write-Host ("  [FAIL]     Port {0,-5} ({1} REQUIRED SERVICE OFFLINE)" -f $item.Port, $item.Service) -ForegroundColor Red
@@ -252,7 +266,39 @@ switch ($Action) {
             }
         }
 
+        Write-Host "`n  --- HTTP Service Readiness Checks ---" -ForegroundColor Gray
+        $httpChecks = @(
+            @{ Name = "Frontend Health"; Url = "http://127.0.0.1:3000/healthz"; Auth = ""; Required = $true },
+            @{ Name = "Backend API"; Url = "http://127.0.0.1:5000/api/health"; Auth = ""; Required = $true },
+            @{ Name = "ONOS REST API"; Url = "http://127.0.0.1:8181/onos/v1/devices"; Auth = "onos:rocks"; Required = $true },
+            @{ Name = "Elasticsearch HTTP"; Url = "http://127.0.0.1:9200/"; Auth = ""; Required = $true },
+            @{ Name = "Kibana Status"; Url = "http://127.0.0.1:5601/api/status"; Auth = ""; Required = $false }
+        )
+        foreach ($hc in $httpChecks) {
+            if ($hc.Name -eq "Kibana Status" -and -not $kibanaRunning) {
+                continue
+            }
+            $curlArgs = @("-s", "-o", "NUL", "-w", "%{http_code}", "--max-time", "4")
+            if ($hc.Auth) { $curlArgs += @("-u", $hc.Auth) }
+            $curlArgs += $hc.Url
+            $code = (& curl.exe @curlArgs 2>$null).Trim()
+            if ($code -eq "200") {
+                Write-Host ("  [HTTP 200] {0}" -f $hc.Name) -ForegroundColor Green
+            } else {
+                $statusTag = if ($hc.Required) { "FAIL" } else { "WARN" }
+                $colorTag = if ($hc.Required) { "Red" } else { "Yellow" }
+                Write-Host ("  [{0}]     {1} returned HTTP {2}" -f $statusTag, $hc.Name, $(if ($code) { $code } else { "ERR" })) -ForegroundColor $colorTag
+                if ($hc.Name -eq "ONOS REST API" -and $code -eq "503") {
+                    Write-Host "             Hint: ONOS OSGi/Atomix error (try: docker compose up -d --no-deps --pull never --force-recreate onos)" -ForegroundColor Yellow
+                }
+                if ($hc.Required) { $allPassed = $false }
+            }
+        }
+
         Write-Host "`n[HEALTH CHECK COMPLETE] Overall Status: $(if ($allPassed) { 'READY' } else { 'NEEDS_ATTENTION' })" -ForegroundColor Cyan
+        if (-not $allPassed) {
+            exit 1
+        }
     }
 
     "logs" {
@@ -381,14 +427,18 @@ switch ($Action) {
 
     "status-topo" {
         Write-Host "[TOPOLOGY STATUS] Inspecting Live SDN Dataplane..." -ForegroundColor Cyan
+        $topologyHealthy = $false
         try {
-            $devsRaw = curl.exe -s -u onos:rocks http://127.0.0.1:8181/onos/v1/devices
-            $hostsRaw = curl.exe -s -u onos:rocks http://127.0.0.1:8181/onos/v1/hosts
-            $linksRaw = curl.exe -s -u onos:rocks http://127.0.0.1:8181/onos/v1/links
+            $devsRaw = curl.exe -s -f --max-time 4 -u onos:rocks http://127.0.0.1:8181/onos/v1/devices
+            if ($LASTEXITCODE -ne 0) { throw "ONOS devices endpoint unavailable" }
+            $hostsRaw = curl.exe -s -f --max-time 4 -u onos:rocks http://127.0.0.1:8181/onos/v1/hosts
+            if ($LASTEXITCODE -ne 0) { throw "ONOS hosts endpoint unavailable" }
+            $linksRaw = curl.exe -s -f --max-time 4 -u onos:rocks http://127.0.0.1:8181/onos/v1/links
+            if ($LASTEXITCODE -ne 0) { throw "ONOS links endpoint unavailable" }
 
-            $devs = $devsRaw | ConvertFrom-Json -ErrorAction SilentlyContinue
-            $hosts = $hostsRaw | ConvertFrom-Json -ErrorAction SilentlyContinue
-            $links = $linksRaw | ConvertFrom-Json -ErrorAction SilentlyContinue
+            $devs = $devsRaw | ConvertFrom-Json -ErrorAction Stop
+            $hosts = $hostsRaw | ConvertFrom-Json -ErrorAction Stop
+            $links = $linksRaw | ConvertFrom-Json -ErrorAction Stop
 
             $devsCount = if ($devs -and $devs.devices) { $devs.devices.Count } else { 0 }
             $hostsCount = if ($hosts -and $hosts.hosts) { $hosts.hosts.Count } else { 0 }
@@ -399,6 +449,7 @@ switch ($Action) {
             Write-Host ("  Directed Links : {0}" -f $linksCount) -ForegroundColor White
 
             if ($devsCount -ge 6 -and $hostsCount -ge 9 -and $linksCount -ge 10) {
+                $topologyHealthy = $true
                 Write-Host "  [HEALTHY] Full 6-switch reference topology active and discovered." -ForegroundColor Green
             } elseif ($devsCount -eq 0) {
                 Write-Host "  [WARN] No switches discovered. Check ONOS Controller and Mininet service." -ForegroundColor Red
@@ -407,6 +458,9 @@ switch ($Action) {
             }
         } catch {
             Write-Host ("  [ERROR] Failed to query ONOS topology: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        }
+        if (-not $topologyHealthy) {
+            exit 1
         }
     }
 }

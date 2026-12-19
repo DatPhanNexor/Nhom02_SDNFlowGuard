@@ -14,7 +14,10 @@ ENV/
 # Node & Frontend dependencies
 node_modules/
 frontend/node_modules/
+build/
+dist/
 frontend/build/
+frontend/dist/
 .pnp
 .pnp.js
 
@@ -25,16 +28,25 @@ frontend/build/
 .env.test.local
 .env.production.local
 
-# Testing & Coverage
+# Testing, Playwright & Coverage
 .coverage
 .pytest_cache/
 coverage/
 htmlcov/
+playwright-report/
+test-results/
+frontend/playwright-report/
+frontend/test-results/
+*.log
 
 # Generated runtime outputs
 backend/generated_reports/
 backend/app/generated_intents/*.json
 !backend/app/generated_intents/.gitkeep
+*.db*
+database/*.db-wal
+database/*.db-shm
+database/*.db-journal
 
 # IDE & Editor files
 .vscode/

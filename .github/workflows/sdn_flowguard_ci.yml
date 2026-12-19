@@ -17,7 +17,7 @@ env:
 jobs:
   backend-validation:
     name: Backend CI & Automated Tests (Python 3.10)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout Source Code
@@ -26,7 +26,7 @@ jobs:
       - name: Set up Python 3.10
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.10.10"
           cache: "pip"
 
       - name: Install Python Dependencies
@@ -46,8 +46,10 @@ jobs:
           python -B backend/defense/sdn_defense_policy.py --self-test
 
       - name: Run Automated Unittest Suite
+        env:
+          SDNFLOW_DB_PATH: ${{ runner.temp }}/sdnflowguard-ci.db
         run: |
-          python -B -m unittest discover -s backend/tests -v
+          python -B -m unittest discover -s backend/tests -t backend -v
 
       - name: Secret Leakage & Configuration Safety Audit
         run: |
@@ -84,9 +86,19 @@ jobs:
         working-directory: frontend
         run: npm ci --legacy-peer-deps
 
+      - name: Run Frontend ESLint With Zero Warnings
+        working-directory: frontend
+        run: npx eslint src --max-warnings=0
+
       - name: Run Frontend Unit & Component Tests
         working-directory: frontend
         run: npm test -- --watchAll=false
+
+      - name: Install Playwright Chromium & Run Mocked E2E Smoke Tests
+        working-directory: frontend
+        run: |
+          npx playwright install --with-deps chromium
+          npm run e2e
 
       - name: Build Production Frontend Artifact
         working-directory: frontend
@@ -95,6 +107,9 @@ jobs:
       - name: Verify Built Production Artifacts
         run: |
           test -f frontend/build/index.html && echo "Frontend production bundle is valid"
+
+      - name: Verify README Evidence Links
+        run: python scripts/verify_readme_screenshots.py
 
   docker-compose-validation:
     name: Docker Compose Syntax & Architecture Validation
@@ -111,3 +126,4 @@ jobs:
       - name: Validate Canonical Compose Configuration
         run: |
           docker compose config --quiet && echo "Canonical docker-compose.yml configuration is valid"
+          docker compose -f docker-compose.yml -f docker-compose.lab.yml config --quiet && echo "Isolated lab override configuration is valid"

@@ -152,21 +152,35 @@ def parse_onos_flow(flow: dict) -> dict:
     is_table_miss = (priority == 0 and not criteria_list)
     has_ip_match = bool(source_ip or destination_ip)
 
+    if ip_proto is not None:
+        protocol_label = IP_PROTO_MAP.get(ip_proto, f"IP_PROTO_{ip_proto}")
+    elif eth_type:
+        protocol_label = ETH_TYPE_MAP.get(str(eth_type).lower(), str(eth_type))
+    else:
+        protocol_label = None
+
+    life_seconds = int(flow.get("life", 0) or 0)
+    raw_state = flow.get("state")
+    state_str = str(raw_state) if raw_state not in (None, "") else "UNKNOWN"
+
     return {
         # Contract-preserved fields
         "id": str(flow.get("id", "")),
         "device_id": str(flow.get("deviceId", "")),
         "app_id": str(flow.get("appId", "")),
-        "state": str(flow.get("state", "ADDED")),
+        "state": state_str,
         "priority": priority,
         "source_ip": source_ip,
         "destination_ip": destination_ip,
         "source_mac": source_mac,
         "destination_mac": destination_mac,
-        "packets": int(flow.get("packets", 0)),
-        "bytes": int(flow.get("bytes", 0)),
-        "life_seconds": int(flow.get("life", 0)),
+        "packets": int(flow.get("packets", 0) or 0),
+        "bytes": int(flow.get("bytes", 0) or 0),
+        "life_seconds": life_seconds,
+        "duration_seconds": life_seconds,
         "output_ports": output_ports,
+        "output_port": ", ".join(output_ports) if output_ports else treatment_summary,
+        "protocol": protocol_label,
         # Enhanced OpenFlow 1.3 match & metadata fields
         "table_id": table_id,
         "table_name": str(flow.get("tableName", table_id)),
@@ -175,6 +189,8 @@ def parse_onos_flow(flow: dict) -> dict:
         "ip_proto": ip_proto,
         "match_criteria": match_summary,
         "criteria_raw": criteria_list,
+        "selector_raw": selector if isinstance(selector, dict) else {"criteria": criteria_list},
+        "treatment_raw": treatment if isinstance(treatment, dict) else {"instructions": instructions},
         "has_ip_match": has_ip_match,
         "is_table_miss": is_table_miss,
         "treatment_summary": treatment_summary,

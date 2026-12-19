@@ -346,7 +346,7 @@ describe('Dashboard UI/UX — Collapsible Panels, i18n & Degraded States', () =>
     const { container } = renderDashboard();
 
     await waitFor(() => {
-      expect(screen.getByText('Switch kết nối')).toBeInTheDocument();
+      expect(screen.getByText('6/6')).toBeInTheDocument();
     });
 
     // eslint-disable-next-line testing-library/no-node-access, testing-library/no-container

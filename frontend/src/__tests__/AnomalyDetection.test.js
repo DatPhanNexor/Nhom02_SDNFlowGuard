@@ -67,6 +67,17 @@ const mockEvaluate = {
   },
 };
 
+const mockDetectorStatus = {
+  data: {
+    data: {
+      state: 'ACTIVE',
+      message: 'Monitoring active - No new anomalies detected',
+      samples_analyzed: 57,
+      last_analysis_utc: '2026-12-12T15:40:00Z',
+    },
+  },
+};
+
 function renderAnomalyDetection(locale = 'vi') {
   window.localStorage.setItem('sdnflowguard_locale', locale);
   return render(
@@ -85,6 +96,7 @@ describe('AnomalyDetection Enterprise NOC/SOC Security Telemetry Verification', 
       if (url.includes('/api/get-anomalies')) return Promise.resolve(mockAnomalies);
       if (url.includes('/api/defense/evidence-correlation')) return Promise.resolve(mockCorrelation);
       if (url.includes('/api/defense/evaluate')) return Promise.resolve(mockEvaluate);
+      if (url.includes('/api/detector-status')) return Promise.resolve(mockDetectorStatus);
       return Promise.reject(new Error(`Unhandled URL: ${url}`));
     });
   });
@@ -94,7 +106,7 @@ describe('AnomalyDetection Enterprise NOC/SOC Security Telemetry Verification', 
 
     // Section 1: Page Header
     expect(await screen.findByText('Anomaly Detection & Host Evidence Correlation')).toBeInTheDocument();
-    expect(screen.getByText(/Detection: ONLINE/i)).toBeInTheDocument();
+    expect(await screen.findByText(/API: ONLINE/i)).toBeInTheDocument();
     expect(screen.getAllByText(/DRY_RUN/i).length).toBeGreaterThanOrEqual(1);
 
     // Section 2: Packet Evidence (wait for async data)

@@ -2,23 +2,23 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import time
 
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 
-from sdn_port_anomaly_detector import (
-    load_samples,
-    analyze,
+try:
+    from .sdn_port_anomaly_detector import load_samples, analyze
+except ImportError:
+    from sdn_port_anomaly_detector import load_samples, analyze
+
+
+ELASTIC_URL = (os.environ.get("SDNFLOW_ELK_URL") or "http://127.0.0.1:9200").rstrip("/") + "/sdnflowguard-events-*/_search"
+LOGSTASH_URL = os.environ.get("SDNFLOW_LOGSTASH_URL") or "http://{}:{}/".format(
+    os.environ.get("SDNFLOW_LOGSTASH_HOST") or "127.0.0.1",
+    os.environ.get("SDNFLOW_LOGSTASH_PORT") or "18080",
 )
-
-
-ELASTIC_URL = (
-    "http://127.0.0.1:9200/"
-    "sdnflowguard-events-*/_search"
-)
-
-LOGSTASH_URL = "http://127.0.0.1:18080/"
 
 
 def http_json(url, payload):

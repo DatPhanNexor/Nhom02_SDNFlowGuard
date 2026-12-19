@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Line, Bar } from 'react-chartjs-2';
 import {
   Chart as ChartJS,
@@ -10,6 +10,7 @@ import {
   Title,
   Tooltip,
   Legend,
+  Filler,
 } from 'chart.js';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
@@ -22,6 +23,7 @@ import { API_BASE_URL } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
 import { useTheme } from '../theme/ThemeContext';
 import './Dashboard.css';
+import { formatVietnamTime, startPolling } from '../services/api';
 
 ChartJS.register(
   CategoryScale,
@@ -31,7 +33,8 @@ ChartJS.register(
   BarElement,
   Title,
   Tooltip,
-  Legend
+  Legend,
+  Filler
 );
 
 function normalizeServiceState(rawValue, backendReachable, isInitialLoading) {
@@ -121,8 +124,11 @@ function Dashboard() {
   const [syncError, setSyncError] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState('--:--:--');
   const navigate = useNavigate();
+  const fetchingRef = useRef(false);
 
-  const fetchDashboardData = useCallback(async () => {
+  const fetchDashboardData = useCallback(async (signal) => {
+    if (fetchingRef.current) return;
+    fetchingRef.current = true;
     setIsRefreshing(true);
     try {
       const [
@@ -143,6 +149,7 @@ function Dashboard() {
         axios.get(`${API_BASE_URL}/api/siem/evaluate-fixtures`, { timeout: 5000 }),
       ]);
 
+      if (signal?.aborted) return;
       const apiUp =
         healthRes.status === 'fulfilled' ||
         statusRes.status === 'fulfilled' ||
@@ -194,20 +201,21 @@ function Dashboard() {
       }
 
       setLastRefreshedAt(
-        new Date().toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US', { hour12: false })
+        formatVietnamTime(new Date())
       );
     } catch (err) {
       console.error('Error fetching dashboard telemetry:', err);
       setBackendReachable(false);
       setSyncError(true);
     } finally {
+      fetchingRef.current = false;
       setIsInitialLoading(false);
       setIsRefreshing(false);
     }
-  }, [language]);
+  }, []);
 
   useEffect(() => {
-    fetchDashboardData();
+    return startPolling(fetchDashboardData, 10000);
   }, [fetchDashboardData, refreshTrigger]);
 
   const handleRefreshAll = () => {
@@ -303,7 +311,7 @@ function Dashboard() {
       datasets: [
         {
           label: t('dashboard.transferredBytes'),
-          data: trafficData.map((flow) => Number(flow.bandwidth || 0)),
+          data: trafficData.map((flow) => Number(flow.bytes ?? flow.bandwidth ?? 0)),
           borderColor: '#0284c7',
           backgroundColor: 'rgba(2, 132, 199, 0.12)',
           borderWidth: 2,

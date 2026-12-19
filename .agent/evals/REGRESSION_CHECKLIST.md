@@ -1,0 +1,13 @@
+# Mandatory Regression Checklist
+- [ ] Legacy SQLite DB migration preserves all pre-existing flows, events, actions, and settings (zero data loss)
+- [ ] Snapshot upsert updates `last_seen_utc` & marks absent flows `REMOVED` without `DELETE FROM flows`
+- [ ] Deleting SQLite flow history requires auth + confirmation, logs audit action, does not delete live ONOS rules, and tombstones prevent stale replay
+- [ ] Duplicate and out-of-order telemetry/alerts are deduplicated idempotently
+- [ ] ONOS/ELK outage degrades cleanly (`STALE`/`OFFLINE`/`502`), never returns false `200` or fake `ACTIVE`/`VERIFIED`
+- [ ] Counter resets do not produce negative rates or spurious spikes
+- [ ] `TEST` alerts never trigger live enforcement
+- [ ] Port-only anomaly without corroborated IP/packet attribution never blocks an IP
+- [ ] Protected IPs/CIDRs (`10.0.0.254`, DNS, loopback, controller, ELK) return `403 REJECTED_BY_SAFETY_GATE`
+- [ ] Unauthenticated live mutation rejected (`401`/`403`)
+- [ ] Verified rollback confirms ONOS rule removal (`ROLLBACK_VERIFIED`)
+- [ ] SQLite, ELK, API, UI, and PDF reports remain consistent in UTC -> UTC+7

@@ -1,6 +1,6 @@
 import React from 'react';
 import '@testing-library/jest-dom';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import axios from 'axios';
 import { LanguageProvider } from '../i18n/LanguageContext';
 import { ThemeProvider } from '../theme/ThemeContext';
@@ -31,6 +31,7 @@ jest.mock('axios', () => ({
   __esModule: true,
   default: {
     get: jest.fn(),
+    post: jest.fn(),
   },
 }));
 
@@ -139,6 +140,7 @@ describe('TrafficOverview Enterprise Topology & Flows Verification', () => {
     expect(screen.getByTitle('Phóng to')).toBeInTheDocument();
     expect(screen.getByTitle('Thu nhỏ')).toBeInTheDocument();
     expect(screen.getByTitle('Vừa khung nhìn')).toBeInTheDocument();
+    expect(await screen.findByText('org.onosproject.core')).toBeInTheDocument();
   });
 
   test('handles topology API failure gracefully', async () => {
@@ -154,5 +156,33 @@ describe('TrafficOverview Enterprise Topology & Flows Verification', () => {
     await waitFor(() => {
       expect(screen.getByText('ONOS: Mất kết nối')).toBeInTheDocument();
     });
+  });
+
+  test('renders UNKNOWN and N/A honestly instead of fake ACTIVE/0 and supports confirmed SQLite flow deletion', async () => {
+    axios.post.mockResolvedValueOnce({
+      data: { deleted_count: 1, live_onos_affected: false, audit_logs_affected: false },
+    });
+
+    renderTrafficOverview('en');
+
+    // Missing state and counters in mockStoredFlows must render UNKNOWN / N/A (never fake ACTIVE)
+    expect(await screen.findByText('UNKNOWN')).toBeInTheDocument();
+    expect(screen.getAllByText('N/A').length).toBeGreaterThan(0);
+
+    // Select row -> open confirmation dialog -> confirm SQLite history deletion
+    const checkbox = screen.getByLabelText('Select stored-1');
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByText(/Delete Selected \(1\)/i));
+    expect(screen.getByText(/does NOT remove live ONOS flow rules/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Confirm Delete History'));
+    await waitFor(() => {
+      expect(axios.post).toHaveBeenCalledWith(
+        expect.stringContaining('/api/flows/delete'),
+        expect.objectContaining({ confirm: true, flow_keys: ['stored-1'] }),
+        expect.any(Object)
+      );
+    });
+    expect(await screen.findByText(/Deleted 1 SQLite history record/)).toBeInTheDocument();
   });
 });

@@ -16,397 +16,432 @@
 
 ---
 
-## 1. Project Overview
+## 01. Giới thiệu và mục tiêu dự án
 
-**SDNFlowGuard** là giải pháp phòng thủ an ninh mạng tự động và giám sát tập trung trên kiến trúc mạng điều khiển bằng phần mềm (Software-Defined Networking - SDN). Dự án được thiết kế và triển khai nhằm giải quyết bài toán phát hiện sớm, đối soát bằng chứng pháp chứng số và ngăn chặn các cuộc tấn công mạng (như ICMP/TCP SYN Flood, Port Scanning) trong các môi trường mạng quy mô phòng lab và trung tâm dữ liệu.
+Dự án kết nối trạng thái mạng, telemetry (dữ liệu đo đạc), bằng chứng gói tin và nhật ký quyết định trong một giao diện. Mục tiêu là hỗ trợ điều tra sự cố và đánh giá chính sách phòng vệ trong lab có thể tái triển khai.
 
-Hệ thống tích hợp trực tiếp với bộ điều khiển **ONOS Controller 2.7.0 LTS** qua giao thức chuẩn **OpenFlow 1.3** và nền tảng thu thập, lưu trữ, trực quan hóa phân tán **ELK Stack (Elasticsearch, Logstash, Kibana)**.
+Phiên bản **v1.0.0** tập trung vào quan sát mạng, quyết định có bằng chứng và khả năng tái triển khai lab cho kỹ sư Network Security, DevOps và Software Engineering.
 
----
+## 02. Chức năng nổi bật
 
-## 2. Problem Statement & Research Motivation
+- Theo dõi topology, luật OpenFlow và tốc độ RX/TX từ chênh lệch bộ đếm theo thời gian.
+- Phát hiện bất thường theo ngưỡng/baseline, số mẫu liên tiếp và thời gian chờ; đối chiếu IP/MAC với bằng chứng host/gói tin.
+- Xem trước Block, Rate Limit, Redirect và Rollback qua Safety Gate; mặc định `DRY_RUN`.
+- Lưu lịch sử SQLite, phân loại nguồn dữ liệu, xuất PDF UTC+7; giao diện Việt/Anh và trợ lý tra cứu chỉ đọc.
 
-Trong các hạ tầng mạng truyền thống, việc phát hiện và ngăn chặn tấn công mạng thường phân mảnh tại từng thiết bị tường lửa (Firewall) hoặc thiết bị phát hiện xâm nhập (IDS/IPS) riêng lẻ, dẫn đến độ trễ phản ứng cao và nguy cơ chặn nhầm các dịch vụ cốt lõi.
+## 03. Kiến trúc hệ thống và sơ đồ mạng
 
-Kiến trúc SDN mang lại khả năng lập trình hóa toàn diện mặt phẳng điều khiển (Control Plane), cho phép thu thập trạng thái mạng tập trung và cài đặt luật luồng động xuống mặt phẳng dữ liệu (Data Plane). Tuy nhiên, nếu thiếu cơ chế kiểm chứng nguồn gốc gói tin và cổng bảo vệ an toàn (Safety Gate), việc tự động hóa phòng thủ có thể bị kẻ tấn công khai thác qua kỹ thuật giả mạo IP/MAC (Spoofing) để kích hoạt cơ chế tự ngắt mạng (Self-Inflicted Denial of Service).
-
----
-
-## 3. System Objectives
-
-1. **Giám sát tập trung thời gian thực:** Thu thập các chỉ số thông lượng gói tin (RX/TX packets, bytes, PPS) từ các switch OpenFlow qua ONOS REST API và lưu trữ chỉ mục trong Elasticsearch.
-2. **Đối soát bằng chứng số đa tầng (Step 63/64 Forensic Corroboration):** Trích xuất thông tin định danh L2/L3 từ mẫu bắt gói tcpdump và đối chiếu chéo với bảng host attachment của switch để xác thực nguồn tấn công.
-3. **Cơ chế phòng thủ an toàn (Multi-layer Safety Gate):** Vận hành mặc định ở chế độ **`DRY_RUN`**, mô phỏng và xem trước cấu trúc luật OpenFlow JSON mà không làm gián đoạn hạ tầng mạng; bảo vệ tuyệt đối các địa chỉ Gateway, DNS, Loopback và dải CIDR hạ tầng.
-4. **Nhật ký kiểm toán & Hoàn tác (Audit Trail & Rollback):** Lưu trữ 100% lịch sử các quyết định can thiệp vào SQLite cục bộ và hỗ trợ thu hồi luật luồng tức thời khi sự cố kết thúc.
-5. **Trợ lý vận hành an ninh (SDN Assistant):** Tích hợp chatbot hỏi đáp song ngữ hỗ trợ kỹ sư SOC/NOC tra cứu dữ liệu thời gian thực trong chế độ chỉ đọc an toàn (Read-Only Guardrail).
-
----
-
-## 4. System Architecture
-
-Hệ thống tuân thủ kiến trúc phân tách 4 mặt phẳng tiêu chuẩn:
-
-```text
-+---------------------------------------------------------------------------------------+
-| APPLICATION & MANAGEMENT PLANE                                                        |
-|   - React 18 Operations Dashboard (Port 3000)                                         |
-|   - Nginx Reverse Proxy (Port 3000 -> Backend Port 5000)                              |
-|   - Flask REST API Backend (Port 5000, Clean Architecture)                            |
-|   - SQLite Audit Repository (database/sdnflowguard.db)                                |
-+-------------------------------------------+-------------------------------------------+
-                                            | Northbound REST API (/onos/v1/*)
-                                            v
-+---------------------------------------------------------------------------------------+
-| CONTROL PLANE                                                                         |
-|   - ONOS SDN Controller 2.7.0 LTS (Web GUI & REST: Port 8181)                         |
-|   - OpenFlow 1.3 Southbound Driver (Binary TCP: Port 6653)                            |
-|   - Multi-layer Safety Gate Policy Engine & Step 64 Evidence Correlator               |
-+-------------------------------------------+-------------------------------------------+
-                                            | OpenFlow 1.3 Protocol (TCP 6653)
-                                            v
-+---------------------------------------------------------------------------------------+
-| DATA PLANE                                                                            |
-|   - Open vSwitch (OVS 3.7.1 in Linux WSL2 Ubuntu Kernel)                              |
-|   - Mininet Emulated Topology (6 Switches: s1-s6, 9 Hosts: h1-h9, 10 Directed Links)   |
-+-------------------------------------------+-------------------------------------------+
-                                            | Telemetry & Alert Webhook (HTTP POST)
-                                            v
-+---------------------------------------------------------------------------------------+
-| OBSERVABILITY PLANE                                                                   |
-|   - Logstash Telemetry Ingestion Pipeline (Port 18080)                                |
-|   - Elasticsearch Indexing Engine (Port 9200, sdnflowguard-events-*)                  |
-|   - Kibana Visual Analytics Dashboard (Port 5601)                                     |
-+---------------------------------------------------------------------------------------+
+```mermaid
+flowchart TB
+  subgraph DP["Data Plane"]
+    MN["Mininet: 9 host<br/>6 switch Open vSwitch"]
+  end
+  subgraph CP["Control Plane"]
+    ONOS["ONOS 2.7"]
+  end
+  subgraph AP["Application Plane"]
+    COL["Collector: counters → PPS"] -->|HTTP JSON| LS["Logstash"]
+    LS --> ES["Elasticsearch"]
+    ES --> KB["Kibana"]
+    ES --> API["Flask: API, detector<br/>Safety Gate"]
+    API --> DB[("SQLite WAL")]
+    API -->|JSON / PDF| UI["React / Nginx"]
+  end
+  MN <-->|OpenFlow 1.3| ONOS
+  ONOS -->|REST| COL
 ```
 
----
-
-## 5. Technology Stack
-
-- **SDN Controller:** ONOS Controller 2.7.0 LTS (Java 11, Apache Karaf OSGi, JVM G1GC cgroup `1400m`).
-- **Southbound Protocol:** OpenFlow 1.3 (TCP 6653).
-- **Data Plane Switching:** Open vSwitch (OVS) 3.7.1, Mininet 2.3.0 trên nền WSL2 Linux.
-- **Backend Application:** Python 3.10+, Flask REST API, SQLite 3, Requests, PyTest/Unittest.
-- **Frontend Dashboard:** React 18 SPA, React Router v6, Lucide Icons, Nginx reverse proxy.
-- **Observability Stack:** Elasticsearch 7.17.x, Logstash 7.17.x, Kibana 7.17.x.
-- **Containerization & Orchestration:** Docker Desktop 4.25+, Docker Compose V2.
-- **Operational Automation:** PowerShell 7 / Windows PowerShell 5.1.
-
----
-
-## 6. SDN Network Topology
-
-Mô hình thực nghiệm phân tầng chuẩn gồm 6 switches OpenFlow, 9 hosts và 10 liên kết có hướng kết nối về ONOS:
-
-```text
-                  [ Core Switch s1 ] <====== Directed Link ======> [ Core Switch s2 ]
-                     /          \                                     /          \
-                    /            \                                   /            \
-          [ Dist Switch s3 ]   [ Dist Switch s4 ]          [ Dist Switch s5 ]   [ Dist Switch s6 ]
-             /     \                 |                        /     \                 |
-          (h1)     (h2)             (h3)                    (h4)     (h5)            (h6)
-      10.0.0.1   10.0.0.2         10.0.0.3                10.0.0.4 10.0.0.5        10.0.0.6
-```
-- **Hosts mở rộng (h7, h8, h9):** Phân bổ tại các phân đoạn mạng kiểm thử mở rộng.
-- **Độ tin cậy liên lạc:** Đã kiểm chứng 100% full-mesh ICMP ping (72/72 cặp có hướng thành công, 0% packet loss).
-
----
-
-## 7. Core Features
-
-- **SDN Topology Discovery & Live Flow Monitoring:** Tự động phát hiện 6 switches, 9 hosts, 10 directed links và phân tích tiêu chí khớp gói (Match Criteria) của toàn bộ 24 flow rules đang nạp trên controller.
-- **Nanosecond Sliding-Window Telemetry Pipeline:** Module Collector định kỳ lấy mẫu thống kê cổng, tính toán tốc độ gói tin (PPS), phát hiện chuỗi lưu lượng bất thường và đẩy vào ELK Stack.
-- **Step 63/64 Forensic Evidence Correlation:** Trích xuất thông tin IP/MAC và nhãn thời gian UTC từ mẫu bắt gói tcpdump, đối chiếu với dữ liệu định danh host của ONOS để xác thực nguồn tấn công.
-- **Multi-layer Safety Gate & Safe DRY_RUN Enforcement:**
-  - Vận hành an toàn mặc định ở chế độ **`DRY_RUN`**, chỉ mô phỏng tác động và xuất bản xem trước JSON mà không ngắt luồng thực tế.
-  - Tự động bảo vệ Default Gateway (`10.0.0.254`), DNS Server (`8.8.8.8`, `1.1.1.1`), Loopback (`127.0.0.0/8`), Multicast (`224.0.0.0/4`) và các dải mạng con hạ tầng.
-  - Ngăn chặn client chưa xác thực tự ý chiếm quyền phê duyệt của quản trị viên (`operator_approved`).
-- **Audit Center & Multi-page A4 PDF Reporting Engine:** Trích xuất báo cáo an ninh số liệu thực tế theo múi giờ `Asia/Ho_Chi_Minh (UTC+07:00)` với bảng biểu phân trang tự động bằng Python thuần.
-- **Read-Only Bilingual SDN Operations Assistant:** Trợ lý ảo tích hợp trực tiếp trên Dashboard, hỗ trợ song ngữ (Tiếng Việt & English), tra cứu trạng thái mạng thời gian thực từ ONOS và bị khóa chặt ở chế độ chỉ đọc.
-
----
-
-## 8. Monitoring & Telemetry Pipeline
-
-```text
-[ Open vSwitch / Mininet ]
-           | (Port Counters: RX/TX Packets & Bytes)
-           v
-[ ONOS Controller 2.7 REST API (:8181/onos/v1/statistics) ]
-           |
-           v
-[ SDN Telemetry Collector (backend/collectors/sdn_overlap_alert_monitor_v2.py) ]
-           | (Sliding window PPS calculation & anomaly streaks)
-           v
-[ Logstash HTTP Ingestion Pipeline (:18080) ]
-           |
-           v
-[ Elasticsearch Cluster (:9200, Index: sdnflowguard-events-*) ]
-           |
-           v
-[ Kibana Visual Dashboard (:5601) ] & [ Flask Backend API (:5000) ]
-```
-
----
-
-## 9. Security Policy & Safety Gate
-
-Thuật toán Safety Gate kiểm soát chặt chẽ mọi chính sách phòng thủ trước khi phát sinh tương tác với ONOS:
-
-1. **`DRY_RUN` Mode (Mặc định an toàn):** Mọi hành động can thiệp (`Block`, `Rate Limit`, `Redirect`) được gắn nhãn `[DRY_RUN] (SIMULATED)`, tạo bản xem trước JSON OpenFlow chuẩn xác và yêu cầu quản trị viên phê duyệt.
-2. **Protected Infrastructure Assets (Bảo vệ tuyệt đối):**
-   - Default Gateway: `10.0.0.254`
-   - Core DNS Resolvers: `8.8.8.8`, `1.1.1.1`
-   - Local Loopback: `127.0.0.0/8`, `::1`
-   - Multicast & Unspecified: `224.0.0.0/4`, `0.0.0.0/8`
-   - Subnet CIDR Overlap Protection (ngăn chặn chặn dải IP bao trùm gateway/controller).
-3. **Rollback Verification:** Khi người vận hành kích hoạt hoàn tác, hệ thống xóa luật trên controller và xác thực lại trạng thái flow table.
-
----
-
-## 10. SDN Assistant (Operations AI Assistant)
-
-Trợ lý thông minh SDN Assistant được tích hợp tại góc phải Dashboard:
-- **Nguyên tắc an toàn:** Hoạt động **100% READ-ONLY**, từ chối mọi yêu cầu thay đổi cấu hình mạng qua chat.
-- **Cơ chế xử lý:** Phân loại ý định song ngữ (Vietnamese / English), trích xuất dữ liệu trực tiếp từ ONOS REST API và CSDL SQLite.
-- **Xử lý câu hỏi tổng hợp:** Trả lời chi tiết trạng thái ONOS Controller, số switch, host, link và đánh giá tình trạng vận hành theo thời gian thực.
-
----
-
-## 11. Setup and Deployment
-
-### 1. Sao chép mã nguồn:
-```powershell
-git clone https://github.com/DatPhanNexor/Nhom02_SDNFlowGuard.git
-cd Nhom02_SDNFlowGuard
-```
-
-### 2. Thiết lập biến môi trường:
-```powershell
-Copy-Item .env.example .env
-```
-
-### 3. Kiểm tra tiền điều kiện hệ thống:
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 check
-```
-
-### 4. Khởi động toàn bộ 6 container microservices:
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 up
-```
-> **Chế độ Low-RAM ($\le$ 8 GB RAM):** Sử dụng cờ `-SkipKibana` để tiết kiệm ~550 MB RAM:
-> ```powershell
-> powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 up -SkipKibana
-> ```
-
-### 5. Mở Dashboard điều hành:
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 open
-```
-Truy cập giao diện tại: **`http://127.0.0.1:3000`**.
-
-### 6. Dừng hệ thống an toàn:
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 down
-```
-
----
-
-## 12. Service Endpoints & Ports
-
-| Dịch vụ | Địa chỉ truy cập / Endpoint | Giao thức | Ghi chú vận hành |
-| :--- | :--- | :---: | :--- |
-| **SDNFlowGuard Dashboard** | **[http://127.0.0.1:3000](http://127.0.0.1:3000)** | HTTP | Bảng điều khiển trung tâm React 18 qua Nginx reverse proxy. |
-| **Backend REST API** | **[http://127.0.0.1:5000/api/health](http://127.0.0.1:5000/api/health)** | HTTP | Endpoint kiểm tra sức khỏe hệ thống và phân phối dữ liệu JSON. |
-| **ONOS Web Management UI** | **[http://127.0.0.1:8181/onos/ui](http://127.0.0.1:8181/onos/ui)** | HTTP | **Bắt buộc nhập `/onos/ui`**. Tài khoản mặc định: `onos` / `rocks`. |
-| **ONOS OpenFlow Southbound** | **`tcp://127.0.0.1:6653`** | OpenFlow 1.3 TCP | Cổng socket nhị phân dành cho switch. **Không mở bằng trình duyệt**. |
-| **Elasticsearch API** | **[http://127.0.0.1:9200](http://127.0.0.1:9200)** | HTTP | Chỉ mục cơ sở dữ liệu sự kiện an ninh mạng. |
-| **Kibana Analytics** | **[http://127.0.0.1:5601](http://127.0.0.1:5601)** | HTTP | Trực quan hóa và phân tích sâu các chỉ số lưu lượng ELK. |
-| **Logstash Telemetry Webhook** | **[http://127.0.0.1:18080](http://127.0.0.1:18080)** | HTTP | Tiếp nhận sự kiện qua POST; mở bằng GET sẽ trả về `ok`. |
-
----
-
-## 13. System Operation & Demonstration Runbook
-
-### Kịch bản thực nghiệm Mininet trong WSL2 Ubuntu:
-```bash
-# 1. Khởi động Open vSwitch
-sudo service openvswitch-switch start
-
-# 2. Khởi tạo tôpô 6 switch kết nối về ONOS
-sudo mn --custom ./infrastructure/mininet/topo_6switches.py --topo custom_topo --controller=remote,ip=127.0.0.1,port=6653 --switch ovsk,protocols=OpenFlow13
-
-# 3. Kiểm tra thông mạch toàn phần (Full-Mesh ICMP)
-mininet> pingall
-
-# 4. Đo thông lượng TCP cơ sở bằng iPerf
-mininet> iperf h1 h9
-```
-
----
-
-## 14. Demo Screenshots & Proofs (29/29 Verified Images)
-
-Dưới đây là bộ ảnh minh chứng thực nghiệm đầy đủ (29 ảnh PNG) được trích xuất trực tiếp từ hệ thống đang vận hành:
-
-### A. System Overview & Infrastructure
-
-| Thành phần & Figure ID | Hình ảnh minh chứng thực nghiệm |
-| :--- | :--- |
-| **Hình 4.1:** Sáu container SDNFlowGuard vận hành ổn định trên Docker Desktop | ![Hình 4.1](screenshots/Hinh_4.1_Docker_06_Containers.png)<br>*Hình 4.1: Trạng thái 6 container microservices (backend, frontend, onos, elasticsearch, logstash, kibana) hoạt động ổn định trên Docker Desktop.* |
-| **Hình 4.2:** Khởi động hệ thống và kiểm tra 7 cổng dịch vụ | ![Hình 4.2](screenshots/Hinh_4.2_KhoiDong_KiemTra_CongDichVu.png)<br>*Hình 4.2: Kết quả kiểm tra tính sẵn sàng và các cổng dịch vụ hạ tầng mạng qua lệnh manage.ps1 check (Overall Status: READY).* |
-| **Hình 4.3:** Health Check hệ thống và quy mô tôpô mạng SDN | ![Hình 4.3](screenshots/Hinh_4.3_HealthCheck_Topology_ONOS.png)<br>*Hình 4.3: Kết quả kiểm tra sức khỏe hệ thống và trạng thái kết nối mạng SDN (6 Switch, 9 Host, 10 Directed Links).* |
-| **Hình 4.6:** Bảng điều khiển trung tâm (Dashboard) và thông lượng cổng switch RX/TX | ![Hình 4.6](screenshots/Hinh_4.6_Dashboard_RX_TX.png)<br>*Hình 4.6: Giao diện Trung tâm Giám sát (Dashboard) hiển thị thông lượng gói tin tức thời trên cổng switch và biểu đồ lưu lượng.* |
-
-### B. SDN Network Monitoring
-
-| Thành phần & Figure ID | Hình ảnh minh chứng thực nghiệm |
-| :--- | :--- |
-| **Hình 4.4:** Sơ đồ tôpô mạng SDN đa switch phân tầng trích xuất từ ONOS | ![Hình 4.4](screenshots/Hinh_4.4_Topo_6Switch_9Host.png)<br>*Hình 4.4: Sơ đồ tôpô mạng SDN đa switch phân tầng trích xuất thời gian thực từ ONOS Controller (6 switch, 9 host, 10 directed links).* |
-| **Hình 4.5:** Danh sách 24 luật luồng OpenFlow 1.3 và Match Criteria | ![Hình 4.5](screenshots/Hinh_4.5_ONOS_24_OpenFlowRules.png)<br>*Hình 4.5: Danh sách 24 luật luồng OpenFlow 1.3 và tiêu chí khớp gói (Match Criteria) được nạp trên các thiết bị chuyển mạch.* |
-
-### C. Security Monitoring & Forensic Audit
-
-| Thành phần & Figure ID | Hình ảnh minh chứng thực nghiệm |
-| :--- | :--- |
-| **Hình 4.7:** Khám phá dữ liệu Elasticsearch (Kibana Discover) với 145 bản ghi | ![Hình 4.7](screenshots/Hinh_4.7_Kibana_145_Events_Telemetry.png)<br>*Hình 4.7: Giao diện Kibana Discover truy vấn 145 bản ghi dữ liệu giám sát telemetry và cảnh báo an ninh trên cụm Elasticsearch.* |
-| **Hình 4.8:** Phát hiện bất thường và đối chiếu bằng chứng nhận dạng host (Step 64) | ![Hình 4.8](screenshots/Hinh_4.8_Anomaly_Host_Correlation.png)<br>*Hình 4.8: Phân hệ phát hiện bất thường và đối chiếu bằng chứng gói tin với định danh host trên tôpô switch ONOS.* |
-| **Hình 4.10:** Nhật ký kiểm toán quyết định phòng thủ (Decision Logs) | ![Hình 4.10](screenshots/Hinh_4.10_DecisionLogs_93_Actions.png)<br>*Hình 4.10: Phân hệ nhật ký kiểm toán (Decision Logs) lưu vết 93 quyết định phòng thủ mạng (89 lịch sử + 4 quyết định 23/11/2026).* |
-| **Hình 4.13:** Trung tâm Báo cáo An ninh & Kiểm toán SOC (Reports & Audit Center) | ![Hình 4.13](screenshots/Hinh_4.13_Reports_93_DefenseActions.png)<br>*Hình 4.13: Trung tâm Báo cáo An ninh & Kiểm toán SOC hiển thị 93 quyết định can thiệp (All Time) và 4 quyết định (Last 30 Days).* |
-| **Hình 4.14:** Báo cáo sự kiện an ninh lịch sử (Security Events & Anomalies) | ![Hình 4.14](screenshots/Hinh_4.14_Reports_08_HistoricalEvents.png)<br>*Hình 4.14: Báo cáo sự kiện an ninh lịch sử (Security Events & Anomalies) hiển thị 8 sự kiện mẫu giai đoạn 2024–2025.* |
-
-### D. Network Defense & Safety Gate
-
-| Thành phần & Figure ID | Hình ảnh minh chứng thực nghiệm |
-| :--- | :--- |
-| **Hình 4.9:** Đánh giá chính sách ngăn chặn địa chỉ IP 10.0.0.2/32 trong DRY_RUN | ![Hình 4.9](screenshots/Hinh_4.9_SafetyGate_Block_Simulation.png)<br>*Hình 4.9: Đánh giá chính sách ngăn chặn địa chỉ IP 10.0.0.2/32 qua Safety Gate trong chế độ mô phỏng DRY_RUN an toàn.* |
-| **Hình 4.11:** Giao diện cấu hình chính sách can thiệp thủ công (Manual Control) | ![Hình 4.11](screenshots/Hinh_4.11_ManualControl_DRY_RUN.png)<br>*Hình 4.11: Giao diện điều khiển luồng lưu lượng thủ công (Manual Traffic Control) với cảnh báo chế độ DRY_RUN và Safety Gate.* |
-| **Hình 4.12:** Phản hồi kiểm toán từ Backend API và xem trước cấu trúc luật OpenFlow | ![Hình 4.12](screenshots/Hinh_4.12_Backend_OpenFlow_Preview.png)<br>*Hình 4.12: Cấu trúc dữ liệu JSON phản hồi từ Backend API và bản xem trước luật OpenFlow 1.3 trước khi áp dụng.* |
-| **Hình 4.16:** Giao diện cấu hình tham số hệ thống (System Settings) | ![Hình 4.16](screenshots/Hinh_4.16_Settings_Detection_SafetyGate.png)<br>*Hình 4.16: Giao diện cấu hình hệ thống (System Settings) gồm chế độ phát hiện, địa chỉ IP và tham số Safety Gate.* |
-| **Hình 4.22:** Kiểm định chính sách bảo vệ hạ tầng trọng yếu của Safety Gate | ![Hình 4.22](screenshots/Hinh_4.22_SafetyGate_ProtectedGateway_9Tests.png)<br>*Hình 4.22: Kiểm định chính sách bảo vệ hạ tầng trọng yếu của Safety Gate (9 bài kiểm thử bảo vệ Gateway/DNS/Loopback).* |
-| **Hình 4.23:** Kiểm thử cơ chế hoàn tác chính sách phòng thủ (Rollback Rule) | ![Hình 4.23](screenshots/Hinh_4.23_Rollback_Simulation_DRY_RUN.png)<br>*Hình 4.23: Kiểm thử cơ chế hoàn tác chính sách phòng thủ (Rollback Defense Rule) trong chế độ mô phỏng DRY_RUN.* |
-
-### E. Network Performance, Telemetry & Verification (10 Ảnh Mở Rộng)
+Topology tham chiếu trong [sdnflowguard_lab_topo.py](infrastructure/mininet/sdnflowguard_lab_topo.py): `s1–s2, s1–s3, s1–s4, s2–s5, s2–s6`; năm liên kết switch được ONOS biểu diễn thành mười liên kết có hướng. Host `h1/h2→s1, h3→s3, h4/h5→s4, h6→s2, h7/h8→s5, h9→s6`; IP `10.0.0.1–10.0.0.9/24`, `h6` là honeypot trong demo.
 
 <details>
-<summary><strong>Xem chi tiết các hình ảnh thực nghiệm hiệu năng mạng và báo cáo PDF (Click để mở)</strong></summary>
+<summary>Sơ đồ kết nối switch và host trong lab</summary>
 
-| Thành phần & Figure ID | Hình ảnh minh chứng thực nghiệm |
-| :--- | :--- |
-| **Hình 4.15(a):** Báo cáo kiểm toán A4 PDF — Trang 1 | ![Hình 4.15a](screenshots/Hinh_4.15.1_AuditPDF_Trang_1.png)<br>*Hình 4.15(a): Báo cáo kiểm toán A4 PDF — Trang 1: Tiêu đề báo cáo, KPI tổng quan và các bản ghi can thiệp đầu tiên.* |
-| **Hình 4.15(b):** Báo cáo kiểm toán A4 PDF — Trang 2 | ![Hình 4.15b](screenshots/Hinh_4.15.2_AuditPDF_Trang_2.png)<br>*Hình 4.15(b): Báo cáo kiểm toán A4 PDF — Trang 2: Chi tiết các bản ghi can thiệp phân dòng zebra shading.* |
-| **Hình 4.15(c):** Báo cáo kiểm toán A4 PDF — Trang 3 | ![Hình 4.15c](screenshots/Hinh_4.15.3_AuditPDF_Trang_3.png)<br>*Hình 4.15(c): Báo cáo kiểm toán A4 PDF — Trang 3: Các bản ghi can thiệp cuối cùng và chữ ký pháp chứng chân trang.* |
-| **Hình 4.17:** Thực nghiệm kiểm chứng truyền thông cơ sở (Baseline ICMP) | ![Hình 4.17](screenshots/Hinh_4.17_Mininet_Ping_h1_h2.png)<br>*Hình 4.17: Thực nghiệm kiểm chứng truyền thông cơ sở (Baseline ICMP) giữa Host h1 (10.0.0.1) và Host h2 (10.0.0.2).* |
-| **Hình 4.18:** Kiểm thử kết nối toàn phần Full-Mesh ICMP giữa 9 host (72/72) | ![Hình 4.18](screenshots/Hinh_4.18_Mininet_PingFullMesh_72_72.png)<br>*Hình 4.18: Kết quả kiểm thử kết nối toàn phần Full-Mesh ICMP giữa 9 host (72/72 cặp có hướng thành công, 0% packet loss).* |
-| **Hình 4.19:** Đo thông lượng TCP bằng iPerf từ Host h1 đến Host h9 | ![Hình 4.19](screenshots/Hinh_4.19_Mininet_iPerf_TCP_h1_h9.png)<br>*Hình 4.19: Đo thông lượng TCP bằng iPerf từ Host h1 đến Host h9 trong môi trường mạng Mininet ảo hóa (~52 Gbit/s).* |
-| **Hình 4.20:** Pipeline tiếp nhận telemetry từ ONOS qua Logstash vào Elasticsearch | ![Hình 4.20](screenshots/Hinh_4.20_ONOS_Logstash_Elasticsearch_38.png)<br>*Hình 4.20: Pipeline tiếp nhận telemetry từ ONOS qua Logstash vào Elasticsearch (38 sự kiện telemetry ghi nhận).* |
-| **Hình 4.21:** Kết quả phân tích của bộ phát hiện bất thường PPS (PPS Detector) | ![Hình 4.21](screenshots/Hinh_4.21_PPSDetector_Normal_UnitTests.png)<br>*Hình 4.21: Kết quả phân tích của bộ phát hiện bất thường PPS (PPS Detector) trong điều kiện lưu lượng bình thường và unit tests.* |
-| **Hình 4.24:** Bảng tổng kết xác minh toàn vẹn hệ thống (System Verification) | ![Hình 4.24](screenshots/Hinh_4.24_SystemVerification_READY_6S9H.png)<br>*Hình 4.24: Bảng tổng kết xác minh toàn vẹn hệ thống (System Verification Summary: 6 Switch, 9 Host, Overall Status READY).* |
+```mermaid
+flowchart TB
+  s1["s1 · h1, h2"] --- s2["s2 · h6"]
+  s1 --- s3["s3 · h3"]
+  s1 --- s4["s4 · h4, h5"]
+  s2 --- s5["s5 · h7, h8"]
+  s2 --- s6["s6 · h9"]
+```
 
 </details>
 
-### F. SDN Assistant Demonstration (3 Ảnh Trợ Lý Ảo)
+ONOS là nguồn trạng thái SDN trực tiếp; OVS/OpenFlow cung cấp counters; Elasticsearch lưu telemetry/cảnh báo; SQLite lưu snapshot và audit. Flask còn đọc topology/host/flow từ ONOS REST; UI gọi REST API. Chính sách gửi tới ONOS phải được cấp quyền và qua Safety Gate. Collector mặc định lấy mẫu 5 giây, đồng bộ flow 10 giây trong Compose; UI cập nhật bằng polling theo chu kỳ.
 
-| Thành phần & Figure ID | Hình ảnh minh chứng thực nghiệm |
-| :--- | :--- |
-| **Hình 4.25(a):** Giao diện Trợ lý vận hành an ninh SDN Assistant (Read-Only) | ![Hình 4.25a](screenshots/Hinh_4.25_Assistant_ReadOnly_UI.png)<br>*Hình 4.25(a): Giao diện Trợ lý vận hành an ninh SDN Assistant hoạt động theo nguyên tắc Read-Only an toàn.* |
-| **Hình 4.25(b):** Trợ lý SDN Assistant xử lý truy vấn trạng thái ONOS bằng tiếng Anh | ![Hình 4.25b](screenshots/Hinh_4.26.1_Assistant_English_ONOS_Query.png)<br>*Hình 4.25(b): Trợ lý SDN Assistant xử lý truy vấn trạng thái ONOS Controller bằng tiếng Anh.* |
-| **Hình 4.25(c):** Phản hồi chi tiết của SDN Assistant về 6 switch từ ONOS REST API | ![Hình 4.25c](screenshots/Hinh_4.26.2_Assistant_ONOS_6Switch_REST.png)<br>*Hình 4.25(c): Phản hồi chi tiết của SDN Assistant về 6 switch kết nối thời gian thực từ ONOS REST API.* |
+## 04. Công nghệ sử dụng và vai trò
 
----
+| Thành phần | Công nghệ đang cấu hình | Vai trò |
+|---|---|---|
+| Mạng lab | Mininet, Open vSwitch, OpenFlow 1.3 | Host/switch mô phỏng và dataplane |
+| Controller | ONOS `2.7-latest` | Topology, host, flow, ACL/meter/intent |
+| Backend | Python 3.10.10, Flask 3.0.3, Gunicorn | API, chính sách, detector, PDF |
+| Dữ liệu | SQLite WAL; ELK 8.15.1 | Lịch sử giao dịch; thu thập, tìm kiếm, trực quan telemetry |
+| Frontend | React 18, React Router 6, Nginx | Dashboard Việt/Anh, truy cập API cùng origin |
+| Triển khai/QA | Docker Compose v2, PowerShell, unittest, Jest, ESLint, GitHub Actions | Vận hành và kiểm thử tự động |
 
-## 15. Testing & Verification
+## 05. Yêu cầu môi trường
 
-SDNFlowGuard duy trì bộ kiểm thử tự động nghiêm ngặt gồm **107 bài kiểm thử** tích hợp và đơn vị:
+Cần Git, Windows 10/11, PowerShell 5.1+ và Docker Desktop chạy Linux containers với Compose v2. Lab dataplane cần WSL2/Linux có Mininet và Open vSwitch; các công cụ này không được Compose cài đặt. Tổng giới hạn RAM sáu container khoảng 4,8 GiB, chưa tính hệ điều hành/WSL và build. Có thể bỏ Kibana bằng `-SkipKibana`.
+
+## 06. Cài đặt và khởi chạy nhanh
+
+Chạy PowerShell tại thư mục chứa repository. Nếu đã có mã nguồn, bỏ qua `git clone` và chuyển vào Git root hiện tại:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
+git clone https://github.com/DatPhanNexor/Nhom02_SDNFlowGuard.git
+Set-Location .\Nhom02_SDNFlowGuard
+git rev-parse --show-toplevel
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+$env:SDNFLOW_DEFENSE_MODE = 'DRY_RUN'
+$demoCredential = Get-Credential -UserName 'operator' -Message 'Nhap API key vao truong Password'
+$env:SDNFLOW_API_KEY = $demoCredential.GetNetworkCredential().Password
+docker info
+docker compose config --quiet
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 up -Build
 ```
 
-### Kết quả kiểm định chất lượng:
-1. **Python Syntax Verification:** 91 tệp Python biên dịch in-memory thành công, **0 lỗi cú pháp**, **0 tệp bytecode (.pyc)** tạo trên đĩa.
-2. **CLI Self-Tests (4/4 PASS):** Monitor V2, Packet Evidence Analyzer, Step 64 Host Correlator, Defense Policy.
-3. **Automated Test Suite (107 Tests PASS):**
-   - Contracts: Elasticsearch & ONOS API schema verification.
-   - Integration: Flask API routes, SQLite CRUD, Webhook ingestion, Chatbot composite query.
-   - Safety: Anti-rogue rules, Gateway/DNS protection, operator authorization guardrails.
-   - Unit: Risk scoring, SIEM normalization, topology parsing, reports date filtering.
-   - End-to-End: Chu trình khép kín telemetry -> forensic correlation -> safety gate.
-4. **Frontend Production Build:** Bản bundle React production tại `frontend/build/index.html` được kiểm chứng mới nhất.
-5. **Database Immutability Check:** Giá trị băm SHA-256 của `database/sdnflowguard.db` không bị suy suyển sau khi chạy kiểm thử (`4be8f31ebdfefc2ab136c0671452375e8d0d8f9ad005901b905a852bc5fa23ac`).
+`config --quiet` thành công không in cấu hình; `up` tạo volume Elasticsearch nếu chưa có và khởi động sáu dịch vụ. Giữ nguyên `.env` đã tồn tại. Biến trong phiên PowerShell ưu tiên hơn `.env` khi Compose nội suy; không dùng override lab cho demo này.
 
----
+| Biến môi trường | Ý nghĩa |
+|---|---|
+| `SDNFLOW_DEFENSE_MODE` | Giữ `DRY_RUN`; yêu cầu từ client không thể ép thực thi trực tiếp |
+| `SDNFLOW_API_KEY` | Khóa cho API thay đổi trạng thái, kể cả mô phỏng; bỏ trống thì từ chối |
+| `SDNFLOW_ONOS_*`, `SDNFLOW_ELK_*` | Kết nối khi chạy backend trên host; Compose dùng địa chỉ service nội bộ |
+| `SDNFLOW_DB_PATH` | SQLite; Compose gắn `./database` vào `/app/database` |
+| `SDNFLOW_FLOW_SYNC_INTERVAL`, `SDNFLOW_CORS_ORIGINS` | Chu kỳ đồng bộ và origin giao diện được phép |
 
-## 16. Project Structure
+Lệnh trên nhập khóa demo qua hộp thoại có che mật khẩu và cấp cho phiên PowerShell; nhập cùng khóa tại **System Settings → Operator Session Authentication**; không đưa khóa vào frontend hoặc Git. Xem [hướng dẫn triển khai](docs/operations/INSTALLATION_AND_DEPLOYMENT.md) để cài dependency và chạy riêng backend/frontend.
 
-```text
-D:\Project\Nhom02_SDNFlowGuard\
-├── backend/                       # Flask REST API, SDN controller actions, and tests
-│   ├── app/                       # Application factory, routes, database adapter, chatbot
-│   ├── collectors/                # Telemetry collector modules (Monitor V1 & V2)
-│   ├── defense/                   # Step 63/64 forensic analysis and Safety Gate
-│   ├── sdnflowguard/              # Clean Architecture domain models & policies
-│   ├── tests/                     # Automated test suite (contracts, integration, safety, unit, e2e)
-│   ├── run.py                     # Backend application entry point
-│   ├── requirements.txt           # Python dependency specification
-│   └── Dockerfile                 # Backend microservice container definition
-├── frontend/                      # React 18 user interface SPA
-│   ├── src/                       # Components, Pages, Theme, Localization (vi/en)
-│   ├── public/                    # Assets, logos, index.html
-│   ├── nginx.conf                 # Nginx reverse proxy configuration
-│   ├── package.json               # Frontend dependencies and npm scripts
-│   └── Dockerfile                 # Frontend microservice container definition
-├── database/                      # SQLite database storage
-│   ├── sdnflowguard.db            # Primary database file (Single Source of Truth)
-│   └── sdnflowguard.db.bak        # Immutable backup snapshot
-├── infrastructure/                # Supporting deployment configurations
-│   ├── mininet/                   # Mininet topology scripts and setup files
-│   └── logstash/                  # Logstash pipeline configuration
-├── screenshots/                   # Verified laboratory screenshots and logo (29 proofs + 1 logo)
-├── scripts/                       # Unified operational automation tools
-│   ├── manage.ps1                 # Full lifecycle stack manager (check, up, down, status...)
-│   ├── test.ps1                   # Master 5-stage test runner and integrity verifier
-│   └── verify_readme_screenshots.py # Script kiểm tra toàn vẹn ảnh README tự động
-├── docs/                          # Comprehensive technical and academic documentation
-│   ├── academic/                  # Academic scope and requirements traceability
-│   ├── architecture/              # System architecture and data flow diagrams
-│   ├── audit/                     # Verification logs and security audits
-│   ├── evidence/                  # Raw experimental data and evidence logs
-│   ├── operations/                # Runbooks and evidence consistency matrices
-│   ├── security/                  # Safety Gate specifications and threat models
-│   └── testing/                   # Test plan, test cases, and test results
-├── .github/workflows/             # Continuous Integration pipeline
-│   └── sdn_flowguard_ci.yml       # GitHub Actions workflow (Python, Node, Docker validation)
-├── docker-compose.yml             # Canonical 6-container Docker Compose configuration
-├── .env.example                   # Environment variable template without secrets
-├── .gitignore                     # Git ignore rules for clean repository
-├── LICENSE                        # Open-source MIT License
-└── README.md                      # Official engineering documentation (This file)
+## 07. Demo thực tế trong 3–5 phút
+
+Thời gian tính sau khi stack và topology sẵn sàng; tải image/build lần đầu không nằm trong demo. Chạy tại Git root:
+
+```powershell
+docker compose ps
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 check
+Invoke-RestMethod http://127.0.0.1:5000/api/health
+Invoke-RestMethod http://127.0.0.1:5000/api/collector-status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 status-topo
 ```
 
----
+Mong đợi sáu container chạy, health HTTP 200 với `defense_mode=DRY_RUN`; topology tham chiếu có 6 switch, 9 host, 10 liên kết có hướng. Collector trống/offline phải được giữ đúng nhãn.
 
-## 17. Troubleshooting Guide
+Nếu chưa có topology: trong WSL/Linux, tại cùng Git root chạy `sudo python3 infrastructure/mininet/sdnflowguard_lab_topo.py --topo reference --cli`. Controller mặc định `127.0.0.1:6653` phải truy cập được từ WSL; xem [triển khai](docs/operations/INSTALLATION_AND_DEPLOYMENT.md) nếu khác chế độ kết nối. Không tạo topology thứ hai trên lab đang dùng.
 
-| Triệu chứng lỗi | Nguyên nhân | Biện pháp xử lý |
-| :--- | :--- | :--- |
-| **`open //./pipe/docker_engine`** | Docker Desktop chưa khởi động hoàn tất. | Mở Docker Desktop, chờ trạng thái xanh lá (*Engine running*), sau đó chạy lại script. |
-| **ONOS UI báo HTTP 403 Forbidden** | Truy cập sai URL gốc `http://127.0.0.1:8181/`. | **Bắt buộc nhập đầy đủ URL:** `http://127.0.0.1:8181/onos/ui` (tài khoản: `onos` / `rocks`). |
-| **Cổng 6653 bị ngắt kết nối trình duyệt** | Cổng OpenFlow 1.3 là socket nhị phân TCP dành riêng cho switch. | Tuyệt đối không mở cổng `6653` bằng trình duyệt web. |
-| **Logstash cổng 18080 hiển thị chữ `ok`** | Mở webhook endpoint qua phương thức GET. | Đây là phản hồi probe chuẩn của Elastic HTTP input. Để xem dữ liệu, hãy truy cập Kibana (`5601`). |
-| **Chính sách PowerShell ExecutionPolicy** | Windows chặn thực thi file script `.ps1`. | Sử dụng cờ Bypass: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\<script>.ps1`. |
+| Thời gian | Thao tác thực tế | Kết quả mong đợi |
+|---|---|---|
+| 0–1 phút | Mở `http://127.0.0.1:3000`; xem Dashboard, Traffic Overview; chạy `pingall` trong Mininet | Host được khám phá; RX/TX phản ánh lưu lượng thực |
+| 1–2 phút | Mở Anomaly Detection, xem nguồn và đối chiếu IP/MAC/UTC | Không có sự kiện thì giữ NO_DATA; port-only chỉ OBSERVE |
+| 2–3 phút | Nhập khóa phiên tại System Settings; mở Manual Traffic Control; giữ DRY_RUN; Block `10.0.0.2/32` | Preview và mô phỏng: `executed: false` |
+| 3–4 phút | Thử Block gateway `10.0.0.254/32`; xem Decision Logs | Safety Gate từ chối IP bảo vệ, nêu lý do |
+| 4–5 phút | Mở Reports, chọn khoảng thời gian, tải PDF | Mode đúng dữ liệu API; bản ghi mô phỏng được phân biệt, thời gian UTC+7 |
 
----
+Demo không yêu cầu tạo tấn công để có cảnh báo. Xem [runbook demo và rollback DRY_RUN](docs/operations/FINAL_DEMO_RUNBOOK.md) để đối chiếu bằng chứng chi tiết.
 
-## 18. Limitations & Research Boundaries
+| Dịch vụ | Endpoint local |
+|---|---|
+| Frontend / Backend | `http://127.0.0.1:3000` / `http://127.0.0.1:5000/api/health` |
+| ONOS UI / OpenFlow | `http://127.0.0.1:8181/onos/ui` / TCP `6653` |
+| Elasticsearch / Kibana | `http://127.0.0.1:9200` / `http://127.0.0.1:5601` |
+| Logstash HTTP | `http://127.0.0.1:18080` |
 
-- **Môi trường thí nghiệm ảo hóa:** Băng thông đo được qua iPerf (~52 Gbps) phản ánh thông lượng bộ nhớ nội bộ của nhân Linux WSL2 giữa các container/process mạng Mininet, không phải là thông số của giao tiếp vật lý ngoài thực tế.
-- **Ranh giới thực thi can thiệp mạng:** Hệ thống duy trì chế độ an toàn `DRY_RUN` để bảo vệ mạng lab, việc thực thi `ACTIVE_ENFORCEMENT` được thiết kế có kiểm soát và yêu cầu xác thực API key của quản trị viên.
-- **Phân loại bản ghi Elasticsearch:** Tổng số 145 tài liệu trong Elasticsearch gồm 106 bản ghi đo thông lượng cổng định kỳ (`sdn_port_traffic`), 11 cảnh báo an ninh (`sdn_anomaly_alert`), 5 snapshot tôpô và 4 gói tin probe; không phải là 145 cuộc tấn công mạng riêng biệt.
+Dừng an toàn: `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 down` (script gọi Compose stop, giữ dữ liệu). Thoát Mininet do mình khởi tạo bằng `exit`. Khi lỗi: `docker compose logs --tail 50 backend`; 401/403 cần kiểm tra khóa và Safety Gate; topology trống cần kiểm tra controller/OpenFlow và `pingall`.
 
----
+## 08. Giao diện và kết quả thực nghiệm
 
-## 19. References & License
+Ảnh gốc là bằng chứng lịch sử, chứa cả dữ liệu thử nghiệm/lịch sử; nhãn và số lượng trong ảnh không phản ánh trạng thái hiện tại. Nhấp ảnh để xem nguyên kích thước.
 
-Dự án được phân phối chính thức theo giấy phép nguồn mở **MIT License**. Chi tiết điều khoản bản quyền xem tại tệp [`LICENSE`](LICENSE).
+<p align="center">
+  <a href="screenshots/Hinh_4.6_Dashboard_RX_TX.png">
+    <img src="screenshots/Hinh_4.6_Dashboard_RX_TX.png" width="880" alt="Dashboard theo dõi trạng thái mạng và lưu lượng RX/TX">
+  </a>
+  <br>
+  <em>Hình 1. Dashboard tách trạng thái dịch vụ, counters và thông lượng.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.4_Topo_6Switch_9Host.png">
+    <img src="screenshots/Hinh_4.4_Topo_6Switch_9Host.png" width="880" alt="Topology SDN gồm sáu switch và chín host">
+  </a>
+  <br>
+  <em>Hình 2. Topology do ONOS khám phá trên Traffic Overview.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.8_Anomaly_Host_Correlation.png">
+    <img src="screenshots/Hinh_4.8_Anomaly_Host_Correlation.png" width="880" alt="Đối chiếu IP/MAC và bằng chứng gói tin">
+  </a>
+  <br>
+  <em>Hình 3. Thiếu tương quan bằng chứng UTC vẫn giữ OBSERVE.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.10_DecisionLogs_93_Actions.png">
+    <img src="screenshots/Hinh_4.10_DecisionLogs_93_Actions.png" width="880" alt="Nhật ký quyết định phòng vệ DRY_RUN">
+  </a>
+  <br>
+  <em>Hình 4. Phân biệt quyết định mô phỏng với bản ghi thực thi lịch sử.</em>
+</p>
+
+<details>
+<summary>Hạ tầng: Docker, ONOS, Kibana và Mininet</summary>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.1_Docker_06_Containers.png">
+    <img src="screenshots/Hinh_4.1_Docker_06_Containers.png" width="880" alt="Sáu container của stack lab.">
+  </a>
+  <br>
+  <em>Hình 5. Sáu container của stack lab.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.2_KhoiDong_KiemTra_CongDichVu.png">
+    <img src="screenshots/Hinh_4.2_KhoiDong_KiemTra_CongDichVu.png" width="880" alt="Khởi động và kiểm tra cổng dịch vụ.">
+  </a>
+  <br>
+  <em>Hình 6. Khởi động và kiểm tra cổng dịch vụ.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.3_HealthCheck_Topology_ONOS.png">
+    <img src="screenshots/Hinh_4.3_HealthCheck_Topology_ONOS.png" width="880" alt="Health check và topology ONOS.">
+  </a>
+  <br>
+  <em>Hình 7. Health check và topology ONOS.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.5_ONOS_24_OpenFlowRules.png">
+    <img src="screenshots/Hinh_4.5_ONOS_24_OpenFlowRules.png" width="880" alt="Luật OpenFlow do ONOS quản lý tại thời điểm chụp.">
+  </a>
+  <br>
+  <em>Hình 8. Luật OpenFlow do ONOS quản lý tại thời điểm chụp.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.7_Kibana_145_Events_Telemetry.png">
+    <img src="screenshots/Hinh_4.7_Kibana_145_Events_Telemetry.png" width="880" alt="Tra cứu telemetry trên Kibana.">
+  </a>
+  <br>
+  <em>Hình 9. Tra cứu telemetry trên Kibana.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.17_Mininet_Ping_h1_h2.png">
+    <img src="screenshots/Hinh_4.17_Mininet_Ping_h1_h2.png" width="880" alt="Kiểm tra ICMP giữa hai host Mininet.">
+  </a>
+  <br>
+  <em>Hình 10. Kiểm tra ICMP giữa hai host Mininet.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.18_Mininet_PingFullMesh_72_72.png">
+    <img src="screenshots/Hinh_4.18_Mininet_PingFullMesh_72_72.png" width="880" alt="Kiểm tra kết nối toàn bộ host.">
+  </a>
+  <br>
+  <em>Hình 11. Kiểm tra kết nối toàn bộ host.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.19_Mininet_iPerf_TCP_h1_h9.png">
+    <img src="screenshots/Hinh_4.19_Mininet_iPerf_TCP_h1_h9.png" width="880" alt="Đo TCP bằng iPerf trong lab.">
+  </a>
+  <br>
+  <em>Hình 12. Đo TCP bằng iPerf trong lab.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.20_ONOS_Logstash_Elasticsearch_38.png">
+    <img src="screenshots/Hinh_4.20_ONOS_Logstash_Elasticsearch_38.png" width="880" alt="Đối chiếu pipeline ONOS, Logstash và Elasticsearch.">
+  </a>
+  <br>
+  <em>Hình 13. Đối chiếu pipeline ONOS, Logstash và Elasticsearch.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.24_SystemVerification_READY_6S9H.png">
+    <img src="screenshots/Hinh_4.24_SystemVerification_READY_6S9H.png" width="880" alt="Kết quả kiểm tra topology lịch sử; không đại diện phiên hiện tại.">
+  </a>
+  <br>
+  <em>Hình 14. Kết quả kiểm tra topology lịch sử; không đại diện phiên hiện tại.</em>
+</p>
+
+</details>
+
+<details>
+<summary>Phòng vệ: Manual Control, Safety Gate và rollback</summary>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.9_SafetyGate_Block_Simulation.png">
+    <img src="screenshots/Hinh_4.9_SafetyGate_Block_Simulation.png" width="880" alt="Safety Gate đánh giá yêu cầu mô phỏng.">
+  </a>
+  <br>
+  <em>Hình 15. Safety Gate đánh giá yêu cầu mô phỏng.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.11_ManualControl_DRY_RUN.png">
+    <img src="screenshots/Hinh_4.11_ManualControl_DRY_RUN.png" width="880" alt="Cấu hình chính sách thủ công ở DRY_RUN.">
+  </a>
+  <br>
+  <em>Hình 16. Cấu hình chính sách thủ công ở DRY_RUN.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.12_Backend_OpenFlow_Preview.png">
+    <img src="screenshots/Hinh_4.12_Backend_OpenFlow_Preview.png" width="880" alt="Payload xem trước luật OpenFlow.">
+  </a>
+  <br>
+  <em>Hình 17. Payload xem trước luật OpenFlow.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.16_Settings_Detection_SafetyGate.png">
+    <img src="screenshots/Hinh_4.16_Settings_Detection_SafetyGate.png" width="880" alt="Cấu hình detector và Safety Gate.">
+  </a>
+  <br>
+  <em>Hình 18. Cấu hình detector và Safety Gate.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.21_PPSDetector_Normal_UnitTests.png">
+    <img src="screenshots/Hinh_4.21_PPSDetector_Normal_UnitTests.png" width="880" alt="Kiểm thử detector theo PPS.">
+  </a>
+  <br>
+  <em>Hình 19. Kiểm thử detector theo PPS.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.22_SafetyGate_ProtectedGateway_9Tests.png">
+    <img src="screenshots/Hinh_4.22_SafetyGate_ProtectedGateway_9Tests.png" width="880" alt="Kiểm thử bảo vệ gateway.">
+  </a>
+  <br>
+  <em>Hình 20. Kiểm thử bảo vệ gateway.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.23_Rollback_Simulation_DRY_RUN.png">
+    <img src="screenshots/Hinh_4.23_Rollback_Simulation_DRY_RUN.png" width="880" alt="Rollback mô phỏng, không sửa dataplane.">
+  </a>
+  <br>
+  <em>Hình 21. Rollback mô phỏng, không sửa dataplane.</em>
+</p>
+
+</details>
+
+<details>
+<summary>Báo cáo: Reports và PDF kiểm toán</summary>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.13_Reports_93_DefenseActions.png">
+    <img src="screenshots/Hinh_4.13_Reports_93_DefenseActions.png" width="880" alt="Báo cáo nhật ký hành động lịch sử.">
+  </a>
+  <br>
+  <em>Hình 22. Báo cáo nhật ký hành động lịch sử.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.14_Reports_08_HistoricalEvents.png">
+    <img src="screenshots/Hinh_4.14_Reports_08_HistoricalEvents.png" width="880" alt="Báo cáo sự kiện có nguồn dữ liệu lịch sử.">
+  </a>
+  <br>
+  <em>Hình 23. Báo cáo sự kiện có nguồn dữ liệu lịch sử.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.15.1_AuditPDF_Trang_1.png">
+    <img src="screenshots/Hinh_4.15.1_AuditPDF_Trang_1.png" width="580" alt="PDF kiểm toán, trang 1.">
+  </a>
+  <br>
+  <em>Hình 24. PDF kiểm toán, trang 1.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.15.2_AuditPDF_Trang_2.png">
+    <img src="screenshots/Hinh_4.15.2_AuditPDF_Trang_2.png" width="580" alt="PDF kiểm toán, trang 2.">
+  </a>
+  <br>
+  <em>Hình 25. PDF kiểm toán, trang 2.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.15.3_AuditPDF_Trang_3.png">
+    <img src="screenshots/Hinh_4.15.3_AuditPDF_Trang_3.png" width="580" alt="PDF kiểm toán, trang 3.">
+  </a>
+  <br>
+  <em>Hình 26. PDF kiểm toán, trang 3.</em>
+</p>
+
+</details>
+
+<details>
+<summary>Assistant: tra cứu chỉ đọc và giao diện tiếng Anh</summary>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.25_Assistant_ReadOnly_UI.png">
+    <img src="screenshots/Hinh_4.25_Assistant_ReadOnly_UI.png" width="420" alt="Trợ lý vận hành chỉ đọc.">
+  </a>
+  <br>
+  <em>Hình 27. Trợ lý vận hành chỉ đọc.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.26.1_Assistant_English_ONOS_Query.png">
+    <img src="screenshots/Hinh_4.26.1_Assistant_English_ONOS_Query.png" width="420" alt="Truy vấn trạng thái ONOS bằng tiếng Anh.">
+  </a>
+  <br>
+  <em>Hình 28. Truy vấn trạng thái ONOS bằng tiếng Anh.</em>
+</p>
+
+<p align="center">
+  <a href="screenshots/Hinh_4.26.2_Assistant_ONOS_6Switch_REST.png">
+    <img src="screenshots/Hinh_4.26.2_Assistant_ONOS_6Switch_REST.png" width="420" alt="Kết quả tra cứu ONOS REST được hiển thị trong trợ lý.">
+  </a>
+  <br>
+  <em>Hình 29. Kết quả tra cứu ONOS REST được hiển thị trong trợ lý.</em>
+</p>
+
+</details>
+
+## 09. Cơ chế bảo mật và phòng vệ
+
+- API thay đổi trạng thái xác thực phía server: chưa cấu hình khóa trả 403, khóa thiếu/sai trả 401. Trình duyệt chỉ lưu khóa trong `sessionStorage`; đây là shared key, chưa có RBAC nhiều người dùng.
+- Safety Gate bảo vệ gateway, controller/ELK, DNS, loopback và CIDR hạ tầng; port counters đơn thuần chỉ dẫn tới **OBSERVE**. Thực thi tự động cần bằng chứng độc lập và tương quan UTC; thực thi thủ công được cấp quyền là luồng riêng.
+- `LIVE/TEST/HISTORICAL/SAMPLE` là nguồn dữ liệu; `DRY_RUN/SIMULATED` là kết quả mô phỏng. `RULE_INSTALLED/ENFORCED` không tự chứng minh `DATAPLANE_VERIFIED`; rollback phải có bằng chứng riêng.
+- SQLite dùng WAL (Write-Ahead Logging), migration, upsert và tombstone chống phát lại lịch sử đã xóa; audit được giữ lại. Thời gian lưu UTC, UI/PDF hiển thị `dd/MM/yyyy HH:mm:ss UTC+7`.
+
+## 10. Kiểm thử và hiệu năng
+
+Chạy tại Git root sau khi cài Python 3.10, Node.js 20 và dependency theo [hướng dẫn triển khai](docs/operations/INSTALLATION_AND_DEPLOYMENT.md):
+
+```powershell
+& .\backend\venv\Scripts\python.exe -B scripts\verify_syntax.py backend
+& .\backend\venv\Scripts\python.exe -B -m unittest discover -s backend/tests -t backend -p "test_*.py"
+& .\backend\venv\Scripts\python.exe -B -m pip check
+& .\backend\venv\Scripts\python.exe -B .agent\scripts\validate_workspace.py
+& .\backend\venv\Scripts\python.exe -B scripts\verify_readme_screenshots.py
+Push-Location frontend
+$env:CI = 'true'
+npx.cmd --no-install eslint src --max-warnings=0
+npm.cmd test -- --watchAll=false --runInBand
+npm.cmd run e2e
+npm.cmd run build
+Pop-Location
+git diff --check
+```
+
+Bộ kiểm định offline hiện hành đạt: **93/93** tệp Python `backend/` (99 tệp toàn repo), **132/132** backend unittest PASS, **58/58** frontend Jest PASS (`10/10` suites), ESLint `0` cảnh báo, **4/4** Playwright E2E smoke test PASS trên desktop (`1280×800`) và mobile (`390×844`) với API mock (`DRY_RUN` + `Safety Gate`, không gửi enforcement thật), và `CI=true npm run build` thành công. CI chạy syntax, self-test, unittest (`-t backend`), ESLint, Jest, Playwright E2E, production build, SQLite và Compose base/lab. Kết quả mới: [tiến độ nghiệm thu](.agent/docs/PROGRESS.md) và [báo cáo kỹ thuật chuẩn](.agent/docs/FINAL_ENGINEERING_REPORT.md). [Ma trận lịch sử](.agent/evals/ACCEPTANCE_MATRIX.md) ghi nhận kết quả lab trước đó (**13/14 PASS**, AC-13 **BLOCKED**); các gate Docker/ONOS live chưa chạy lại trong đợt kiểm định offline gần nhất được giữ nguyên trạng thái `BLOCKED/NOT RUN`.
+
+[Benchmark lab ngày 14/12/2026](.agent/evals/BENCHMARK_BASELINE.md): 125 lượt API tuần tự sau warm-up và 100 lượt đồng thời/4 worker; 225/225 HTTP 200, 83,71 req/s, p95 đồng thời 132,07 ms; SQLite WAL p95 2,11 ms. Kiểm đo offline in-process trên bản sao SQLite ([P1c Performance Audit](docs/audit/P1C_PERFORMANCE_AUDIT.md)): các endpoint đọc đạt p95 `0,18–7,84 ms`. Sáu kịch bản detector: TP=2, FP=0, FN=0, TN=4, độ trễ 5 giây. Đây là phép đo lab có phạm vi giới hạn, không phải SLA hay tỷ lệ phát hiện tổng quát.
+
+## 11. Cấu trúc thư mục chính
+
+`backend/app`: lớp tương thích/API, controller và báo cáo; `backend/sdnflowguard`: domain/policy, application, infrastructure và HTTP; `backend/collectors`: telemetry; `backend/defense`: bằng chứng; `backend/tests`: regression (ghi chú chồng lấn tầng backend tại [CURRENT_ARCHITECTURE.md](docs/architecture/CURRENT_ARCHITECTURE.md)). `frontend/src`: React SPA; `frontend/e2e`: Playwright smoke tests (mock API). `infrastructure`: Compose/Logstash/Mininet; `database`: SQLite; `scripts`: vận hành & kiểm tra; `docs`: tài liệu (`operations/FINAL_DEMO_RUNBOOK.md`, `audit/P1A..P1E`, `archive/` chứa bản cũ đã thay thế); `screenshots`: 30 ảnh gốc; `.github`: CI; `.agent`: quy tắc, 20 skills, workflows và evidence.
+
+## 12. Hạn chế, tài liệu và giấy phép
+
+- **Mức độ sẵn sàng (trung thực):** **Portfolio-ready có giới hạn kiểm chứng**; **Production NOT READY** (`AC-13 BLOCKED`); môi trường **Docker/Compose và ONOS/Mininet lab chưa tái nghiệm thu** trong đợt kiểm định offline hiện tại.
+- **Giới hạn kỹ thuật:** lab đơn node, chưa có HTTP rate-limiting middleware (OWASP API4), SQLite/report tăng chi phí khi lịch sử lớn; API key dùng chung (`sessionStorage`), HTTP local, Elasticsearch chưa bật TLS/auth; `onosproject/onos:2.7-latest` chưa khóa digest. Trợ lý dựa trên logic tra cứu có cấu trúc; không dùng mô hình AI/ML tự huấn luyện. Triển khai production bắt buộc bổ sung TLS, OIDC/JWT RBAC, Elasticsearch X-Pack TLS/auth, rate limiting và xoay vòng credentials.
+
+Đọc thêm [kiến trúc](.agent/docs/ARCHITECTURE.md), [hợp đồng dữ liệu/API](.agent/docs/DATA_CONTRACTS.md), [mô hình đe dọa](.agent/docs/THREAT_MODEL.md), [báo cáo kỹ thuật](.agent/docs/FINAL_ENGINEERING_REPORT.md), [runbook demo](docs/operations/FINAL_DEMO_RUNBOOK.md), [vận hành/khôi phục](.agent/docs/RUNBOOK.md), [kiểm toán 5 góc nhìn](docs/audit/P1A_ARCHITECTURE_AUDIT.md) và [changelog](CHANGELOG.md). Giấy phép [MIT](LICENSE).

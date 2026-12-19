@@ -89,6 +89,8 @@ def _evaluate_action_gate(
     dry_run=None,
     test_only=False,
     operator_authenticated=None,
+    source_ip_attributed=False,
+    historical_alert_correlation_verified=False,
 ):
     api_info = _resolve_onos_api()
     is_manual = str(admin_or_automated).lower() == "admin"
@@ -101,6 +103,8 @@ def _evaluate_action_gate(
         target_ip=target_ip,
         dst_ip=dst_ip,
         test_only=test_only,
+        source_ip_attributed=source_ip_attributed,
+        historical_alert_correlation_verified=historical_alert_correlation_verified,
         manual_operator_override=is_manual,
         operator_approved=is_manual,
         operator_authenticated=resolved_operator_auth,
@@ -110,6 +114,14 @@ def _evaluate_action_gate(
         explicit_dry_run=dry_run,
     )
     return verdict, api_info
+
+
+def is_valid_mac(mac):
+    """Validate colon-separated IEEE 802 MAC address."""
+    if not mac or not isinstance(mac, str):
+        return False
+    parts = mac.strip().split(":")
+    return len(parts) == 6 and all(len(p) == 2 and all(c in "0123456789abcdefABCDEF" for c in p) for p in parts)
 
 
 def create_acl_rule(
@@ -126,11 +138,26 @@ def create_acl_rule(
     dry_run=None,
     admin_or_automated="Admin",
     operator_authenticated=None,
+    test_only=False,
+    source_ip_attributed=False,
+    historical_alert_correlation_verified=False,
 ):
     if src_ip and not is_valid_ip(src_ip):
         return {"status": "VALIDATION_ERROR", "error": f"Invalid source IP address: {src_ip}"}
     if dst_ip and not is_valid_ip(dst_ip):
         return {"status": "VALIDATION_ERROR", "error": f"Invalid destination IP address: {dst_ip}"}
+    if src_mac and not is_valid_mac(src_mac):
+        return {"status": "VALIDATION_ERROR", "error": f"Invalid source MAC address: {src_mac}"}
+    if dst_mac and not is_valid_mac(dst_mac):
+        return {"status": "VALIDATION_ERROR", "error": f"Invalid destination MAC address: {dst_mac}"}
+    for port_label, port_val in (("source", src_port), ("destination", dst_port)):
+        if port_val not in (None, ""):
+            try:
+                port_num = int(port_val)
+                if not (1 <= port_num <= 65535):
+                    raise ValueError
+            except (TypeError, ValueError):
+                return {"status": "VALIDATION_ERROR", "error": f"Invalid {port_label} port: {port_val}"}
     if action not in ["ALLOW", "DENY"]:
         return {"status": "VALIDATION_ERROR", "error": f"Invalid action: {action}"}
 
@@ -159,6 +186,14 @@ def create_acl_rule(
         criteria.append({"type": "IPV4_SRC", "ip": src_ip})
     if dst_ip:
         criteria.append({"type": "IPV4_DST", "ip": dst_ip})
+    protocol_number = {"TCP": 6, "UDP": 17, "ICMP": 1}.get(str(ip_proto).upper())
+    if protocol_number is not None:
+        criteria.append({"type": "IP_PROTO", "protocol": protocol_number})
+    if str(ip_proto).upper() in ("TCP", "UDP"):
+        if src_port:
+            criteria.append({"type": f"{str(ip_proto).upper()}_SRC", "tcpPort" if protocol_number == 6 else "udpPort": int(src_port)})
+        if dst_port:
+            criteria.append({"type": f"{str(ip_proto).upper()}_DST", "tcpPort" if protocol_number == 6 else "udpPort": int(dst_port)})
     flow_rule_preview = {
         "priority": 40010,
         "timeout": 300,
@@ -176,7 +211,10 @@ def create_acl_rule(
         dst_ip=dst_ip,
         admin_or_automated=admin_or_automated,
         dry_run=dry_run,
+        test_only=test_only,
         operator_authenticated=operator_authenticated,
+        source_ip_attributed=source_ip_attributed,
+        historical_alert_correlation_verified=historical_alert_correlation_verified,
     )
     if not verdict.safety_checks["valid_and_unprotected_target"]:
         return {
@@ -214,6 +252,30 @@ def create_acl_rule(
             auth=api_info["auth"],
             timeout=5,
         )
+        # Prevent duplicate identical ACL rules in ONOS
+        existing_rules = list_acl_rules()
+        if isinstance(existing_rules, list):
+            for rule in existing_rules:
+                if not isinstance(rule, dict):
+                    continue
+                src_match = (not src_ip) or (rule.get("srcIp", "").strip() == src_ip)
+                dst_match = (not dst_ip) or (rule.get("dstIp", "").strip() == dst_ip)
+                action_match = str(rule.get("action", "")).upper() == action
+                if src_match and dst_match and action_match:
+                    return {
+                        "request_id": generate_request_id(),
+                        "timestamp_utc": _utc_now_iso(),
+                        "status": "RULE_APPLIED",
+                        "controller_accepted": True,
+                        "controller_status": 200,
+                        "verification_status": "RULE_INSTALLED",
+                        "rule_id": rule.get("id"),
+                        "executed": True,
+                        "dry_run": False,
+                        "defense_mode": verdict.defense_mode,
+                        "acl_rule": acl_rule,
+                        "flow_rule_preview": flow_rule_preview,
+                    }
         response = requests.post(url, json=acl_rule, auth=api_info["auth"], timeout=10)
         accepted = response.status_code in (200, 201)
         verification_status = "EXECUTION_FAILED"
@@ -273,13 +335,15 @@ def block_ip(
     dry_run=None,
     test_only=False,
     operator_authenticated=None,
+    source_ip_attributed=False,
+    historical_alert_correlation_verified=False,
 ):
     if src_ip and "/" not in str(src_ip):
         src_ip = f"{src_ip}/32"
     if dst_ip and "/" not in str(dst_ip):
         dst_ip = f"{dst_ip}/32"
 
-    verdict, _ = _evaluate_action_gate(
+    verdict, api_info = _evaluate_action_gate(
         "block_ip",
         target_ip=src_ip,
         dst_ip=dst_ip,
@@ -287,11 +351,16 @@ def block_ip(
         dry_run=dry_run,
         test_only=test_only,
         operator_authenticated=operator_authenticated,
+        source_ip_attributed=source_ip_attributed,
+        historical_alert_correlation_verified=historical_alert_correlation_verified,
     )
 
     if not verdict.safety_checks["valid_and_unprotected_target"] or not verdict.safety_checks["not_test_only_alert"]:
+        log_action("Block [REJECTED_BY_SAFETY_GATE]", "; ".join(verdict.rejection_reasons),
+                   src_ip or dst_ip or "N/A", admin_or_automated)
         return {
             "request_id": generate_request_id(),
+            "timestamp_utc": _utc_now_iso(),
             "status": "REJECTED_BY_SAFETY_GATE",
             "executed": False,
             "dry_run": verdict.dry_run,
@@ -299,14 +368,7 @@ def block_ip(
             "safety_verdict": verdict.to_dict(),
         }
 
-    mode_tag = " [DRY_RUN]" if (verdict.dry_run or not verdict.allowed_to_execute) else ""
-    log_action(
-        action_type=f"Block{mode_tag}",
-        reason=f"Blocked traffic for {src_ip} to {dst_ip}.{mode_tag}",
-        source_ip=src_ip or dst_ip or "N/A",
-        admin_or_automated=admin_or_automated,
-    )
-    return create_acl_rule(
+    result = create_acl_rule(
         src_ip=src_ip,
         dst_ip=dst_ip,
         src_mac=src_mac,
@@ -315,12 +377,19 @@ def block_ip(
         eth_type=eth_type or "0x0800",
         src_port=src_port,
         dst_port=dst_port,
-        ip_proto=ip_proto or "TCP",
+        ip_proto=ip_proto,
         action="DENY",
         dry_run=verdict.dry_run,
         admin_or_automated=admin_or_automated,
         operator_authenticated=operator_authenticated,
+        test_only=test_only,
+        source_ip_attributed=source_ip_attributed,
+        historical_alert_correlation_verified=historical_alert_correlation_verified,
     )
+    outcome = result.get("verification_status") or result.get("status", "UNVERIFIED")
+    log_action(f"Block [{outcome}]", f"Block request for {src_ip} to {dst_ip}; protocol={ip_proto or 'ALL'}; {outcome}; executed={result.get('executed', False)}.",
+               src_ip or dst_ip or "N/A", admin_or_automated)
+    return result
 
 
 def allow_ip(
@@ -377,7 +446,7 @@ def allow_ip(
         eth_type=eth_type or "0x0800",
         src_port=src_port,
         dst_port=dst_port,
-        ip_proto=ip_proto or "TCP",
+        ip_proto=ip_proto,
         action="ALLOW",
         dry_run=verdict.dry_run,
         admin_or_automated=admin_or_automated,
@@ -472,16 +541,15 @@ def unblock_ip(
             }
         return err_msg
 
-    mode_tag = " [DRY_RUN]" if verdict.dry_run else ""
-    log_action(
-        action_type=f"Unblock{mode_tag}",
-        reason=f"Unblock traffic from {src_ip} to {dst_ip}.{mode_tag}",
-        source_ip=src_ip or dst_ip or "N/A",
-        admin_or_automated=admin_or_automated,
-    )
-
     if verdict.dry_run or not verdict.allowed_to_execute:
         is_approval_blocked = not verdict.dry_run and not verdict.allowed_to_execute
+        mode_tag = " [APPROVAL_REQUIRED]" if is_approval_blocked else " [ROLLBACK_SIMULATED]"
+        log_action(
+            action_type=f"Unblock{mode_tag}",
+            reason=f"Rollback request from {src_ip} to {dst_ip}.{mode_tag}",
+            source_ip=src_ip or dst_ip or "N/A",
+            admin_or_automated=admin_or_automated,
+        )
         msg = (
             f"Operator authentication required to rollback IP {src_ip or dst_ip}"
             if is_approval_blocked
@@ -505,6 +573,12 @@ def unblock_ip(
     acl_rules = list_acl_rules()
     if acl_rules is None:
         err_msg = "Cannot communicate with ONOS controller (controller unavailable)"
+        log_action(
+            action_type="Unblock [CONTROLLER_UNAVAILABLE]",
+            reason=f"Rollback failed for {src_ip or dst_ip}: {err_msg}",
+            source_ip=src_ip or dst_ip or "N/A",
+            admin_or_automated=admin_or_automated,
+        )
         if return_structured:
             return {
                 "request_id": generate_request_id(),
@@ -520,6 +594,8 @@ def unblock_ip(
             }
         return err_msg
 
+    deleted_ids = []
+    last_status_code = None
     for rule in acl_rules:
         if isinstance(rule, dict):
             rule_src_ip = rule.get("srcIp", "").strip()
@@ -529,33 +605,17 @@ def unblock_ip(
                 delete_url = f"{api_info['base_url']}/acl/rules/{rule_id}"
                 try:
                     response = requests.delete(delete_url, auth=api_info["auth"], timeout=10)
+                    last_status_code = response.status_code
                     if response.status_code in (200, 204):
-                        # Verify rule removal from ONOS (safely handling None if ONOS disconnects)
-                        rem_rules = list_acl_rules()
-                        if rem_rules is None:
-                            v_result = "CONTROLLER_ACCEPTED_UNVERIFIED"
-                        else:
-                            still_there = any(
-                                r.get("id") == rule_id for r in rem_rules if isinstance(r, dict)
-                            )
-                            v_result = "ROLLBACK_VERIFIED" if not still_there else "DELETE_REQUEST_ACCEPTED"
-                        msg = f"Successfully unblocked traffic for IP: {src_ip or dst_ip}"
-                        if return_structured:
-                            return {
-                                "request_id": generate_request_id(),
-                                "timestamp_utc": _utc_now_iso(),
-                                "status": "ROLLBACK_COMPLETED",
-                                "target_ip": clean_target,
-                                "executed": True,
-                                "dry_run": False,
-                                "rule_id": rule_id,
-                                "controller_status": response.status_code,
-                                "verification_result": v_result,
-                                "message": msg,
-                            }
-                        return msg
+                        deleted_ids.append(rule_id)
                     else:
                         fail_msg = f"ONOS failed to delete rule {rule_id}: HTTP {response.status_code}"
+                        log_action(
+                            action_type="Unblock [ROLLBACK_FAILED]",
+                            reason=fail_msg,
+                            source_ip=src_ip or dst_ip or "N/A",
+                            admin_or_automated=admin_or_automated,
+                        )
                         if return_structured:
                             return {
                                 "request_id": generate_request_id(),
@@ -571,6 +631,13 @@ def unblock_ip(
                             }
                         return fail_msg
                 except requests.exceptions.RequestException as exc:
+                    err_txt = f"Failed to delete rule {rule_id}: {exc}"
+                    log_action(
+                        action_type="Unblock [ROLLBACK_FAILED]",
+                        reason=err_txt,
+                        source_ip=src_ip or dst_ip or "N/A",
+                        admin_or_automated=admin_or_automated,
+                    )
                     if return_structured:
                         return {
                             "request_id": generate_request_id(),
@@ -582,11 +649,50 @@ def unblock_ip(
                             "controller_status": None,
                             "verification_result": "EXECUTION_FAILED",
                             "error": str(exc),
-                            "message": f"Failed to delete rule {rule_id}: {exc}",
+                            "message": err_txt,
                         }
-                    return f"Failed to delete rule {rule_id}: {exc}"
+                    return err_txt
+
+    if deleted_ids:
+        rem_rules = list_acl_rules()
+        if rem_rules is None:
+            v_result = "CONTROLLER_ACCEPTED_UNVERIFIED"
+        else:
+            deleted_set = set(deleted_ids)
+            still_there = any(
+                r.get("id") in deleted_set for r in rem_rules if isinstance(r, dict)
+            )
+            v_result = "ROLLBACK_VERIFIED" if not still_there else "DELETE_REQUEST_ACCEPTED"
+        log_action(
+            action_type=f"Unblock [{v_result}]",
+            reason=f"Removed ONOS ACL rule(s) {', '.join(str(x) for x in deleted_ids)} for {src_ip or dst_ip}; verification={v_result}.",
+            source_ip=src_ip or dst_ip or "N/A",
+            admin_or_automated=admin_or_automated,
+        )
+        msg = f"Successfully unblocked traffic for IP: {src_ip or dst_ip}"
+        if return_structured:
+            return {
+                "request_id": generate_request_id(),
+                "timestamp_utc": _utc_now_iso(),
+                "status": "ROLLBACK_COMPLETED",
+                "target_ip": clean_target,
+                "executed": True,
+                "dry_run": False,
+                "rule_id": deleted_ids[0],
+                "deleted_rule_ids": deleted_ids,
+                "controller_status": last_status_code,
+                "verification_result": v_result,
+                "message": msg,
+            }
+        return msg
 
     msg = f"No ACL rule found for IP {src_ip or dst_ip}"
+    log_action(
+        action_type="Unblock [ROLLBACK_SKIPPED_NO_RULE]",
+        reason=msg,
+        source_ip=src_ip or dst_ip or "N/A",
+        admin_or_automated=admin_or_automated,
+    )
     if return_structured:
         return {
             "request_id": generate_request_id(),
@@ -961,8 +1067,9 @@ def create_point_to_point_intents(
     dst_device,
     src_port,
     dst_port,
+    destination_mac=None,
     app_id="org.onosproject.cli",
-    priority=200,
+    priority=40000,
 ):
     return point_to_point_intent(
         source_ip=source_ip,
@@ -971,6 +1078,7 @@ def create_point_to_point_intents(
         dst_device=dst_device,
         src_port=src_port,
         dst_port=dst_port,
+        destination_mac=destination_mac,
         app_id=app_id,
         priority=priority,
     )
@@ -1072,6 +1180,7 @@ def redirect_traffic_full(
         dst_device=dst_device_id,
         src_port=src_port,
         dst_port=dst_port,
+        destination_mac=honeypot_host.get("mac"),
     )
     return {
         "request_id": generate_request_id(),

@@ -2,10 +2,11 @@ import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { Network } from 'vis-network';
 import axios from 'axios';
 import OnosLiveFlows from './OnosLiveFlows';
-import { API_BASE_URL } from '../config/apiConfig';
+import { API_BASE_URL, getApiHeaders } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
 import { useTheme } from '../theme/ThemeContext';
 import './TrafficOverview.css';
+import { formatVietnamTime, notifyActionsChanged, startPolling } from '../services/api';
 
 const TOPOLOGY_POLL_INTERVAL_MS = 5000;
 
@@ -229,11 +230,33 @@ function TrafficOverview() {
     links: [],
   });
   const [filterMode, setFilterMode] = useState('active_only'); // 'active_only' | 'all'
-  const [controllerStatus, setControllerStatus] = useState('ONLINE');
+  const [controllerStatus, setControllerStatus] = useState('CHECKING');
   const [topologyError, setTopologyError] = useState('');
   const [lastUpdated, setLastUpdated] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [flowData, setFlowData] = useState([]);
+  const [flowMeta, setFlowMeta] = useState({
+    pagination: { page: 1, page_size: 25, total: 0, total_pages: 1 },
+    counts: { total: 0, active: 0, removed: 0, historical: 0 },
+    sync_status: 'CHECKING',
+    last_synced_utc: null,
+    stale: false,
+    last_error: null,
+  });
+  const [flowLoadError, setFlowLoadError] = useState(false);
+  const [flowLifecycleFilter, setFlowLifecycleFilter] = useState('ALL');
+  const [flowSearch, setFlowSearch] = useState('');
+  const [flowPage, setFlowPage] = useState(1);
+  const [selectedFlowKeys, setSelectedFlowKeys] = useState([]);
+  const [syncingFlows, setSyncingFlows] = useState(false);
+  const [flowActionMessage, setFlowActionMessage] = useState('');
+  const [showRetentionPanel, setShowRetentionPanel] = useState(false);
+  const [retentionDays, setRetentionDays] = useState('30');
+  const [retentionStart, setRetentionStart] = useState('');
+  const [retentionEnd, setRetentionEnd] = useState('');
+  const [retentionPreview, setRetentionPreview] = useState(null);
+  const [deleteConfirmMode, setDeleteConfirmMode] = useState(null); // 'selected' | 'retention' | null
+  const [isDeletingFlows, setIsDeletingFlows] = useState(false);
   const [physicsActive, setPhysicsActive] = useState(true);
 
   // Fetch Topology from Backend Gateway
@@ -254,7 +277,7 @@ function TrafficOverview() {
       const isUnavailable = response.data?.controller_status === 'UNAVAILABLE';
       setControllerStatus(isUnavailable ? 'UNAVAILABLE' : 'ONLINE');
       setTopologyError(isUnavailable ? t('trafficOverview.topologyUnavailable') : '');
-      setLastUpdated(new Date().toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US'));
+      if (!isUnavailable) setLastUpdated(formatVietnamTime(new Date()));
     } catch (error) {
       if (!isMountedRef.current) return;
       setControllerStatus('UNAVAILABLE');
@@ -265,7 +288,7 @@ function TrafficOverview() {
         setIsRefreshing(false);
       }
     }
-  }, [t, language]);
+  }, [t]);
 
   // Safe Polling Interval (every 5s)
   useEffect(() => {
@@ -284,28 +307,167 @@ function TrafficOverview() {
     };
   }, [fetchTopology]);
 
-  // Fetch Stored SQLite Flow Table
+  // Fetch Stored SQLite Flow History (paginated, filtered, with staleness metadata)
+  const fetchStoredFlows = useCallback(async (signal) => {
+    try {
+      const params = {
+        page: flowPage,
+        page_size: 25,
+      };
+      if (flowLifecycleFilter !== 'ALL') params.lifecycle_state = flowLifecycleFilter;
+      if (flowSearch.trim()) params.search = flowSearch.trim();
+      const response = await axios.get(`${API_BASE_URL}/api/get-flows`, {
+        params,
+        timeout: 4500,
+        signal,
+      });
+      if (signal?.aborted) return;
+      const body = response.data || {};
+      const rows = Array.isArray(body.data) ? body.data : [];
+      setFlowData(rows);
+      setFlowMeta({
+        pagination: body.pagination || { page: flowPage, page_size: 25, total: rows.length, total_pages: 1 },
+        counts: body.counts || { total: rows.length, active: 0, removed: 0, historical: rows.length },
+        sync_status: body.sync_status || (rows.length > 0 ? 'HISTORICAL_ONLY' : 'NO_DATA'),
+        last_synced_utc: body.last_synced_utc || null,
+        stale: Boolean(body.stale),
+        last_error: body.last_error || null,
+      });
+      setFlowLoadError(false);
+    } catch (error) {
+      if (signal?.aborted) return;
+      setFlowLoadError(true);
+    }
+  }, [flowPage, flowLifecycleFilter, flowSearch]);
+
   useEffect(() => {
-    let mounted = true;
-    const fetchFlows = async () => {
-      try {
-        const response = await axios.get(`${API_BASE_URL}/api/get-flows`, { timeout: 4500 });
-        if (mounted) {
-          setFlowData(Array.isArray(response.data?.data) ? response.data.data : []);
-        }
-      } catch (error) {
-        if (mounted) setFlowData([]);
+    return startPolling(fetchStoredFlows, 10000);
+  }, [fetchStoredFlows]);
+
+  const handleSyncFlowsNow = async () => {
+    if (syncingFlows) return;
+    setSyncingFlows(true);
+    setFlowActionMessage('');
+    try {
+      const res = await axios.post(
+        `${API_BASE_URL}/api/save-flows`,
+        {},
+        { headers: getApiHeaders(), timeout: 10000 }
+      );
+      const sync = res.data?.sync;
+      setFlowActionMessage(
+        sync
+          ? language === 'vi'
+            ? `Đồng bộ ONOS -> SQLite thành công: +${sync.inserted} mới, ${sync.updated} cập nhật, ${sync.marked_removed} đã gỡ.`
+            : `ONOS -> SQLite sync complete: +${sync.inserted} inserted, ${sync.updated} updated, ${sync.marked_removed} marked removed.`
+          : res.data?.message || (language === 'vi' ? 'Đã đồng bộ snapshot từ ONOS.' : 'Synchronized flow snapshot from ONOS.')
+      );
+      await fetchStoredFlows();
+    } catch (err) {
+      setFlowActionMessage(
+        err.response?.data?.error ||
+          (language === 'vi' ? 'Không thể đồng bộ ONOS -> SQLite.' : 'Failed to synchronize flows from ONOS.')
+      );
+    } finally {
+      setSyncingFlows(false);
+    }
+  };
+
+  const getRowFlowKey = (flow, idx) => flow.flow_key || flow.id || flow.flow_id || `row-${idx}`;
+
+  const toggleSelectFlow = (key) => {
+    setSelectedFlowKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const toggleSelectAllOnPage = () => {
+    const pageKeys = flowData.map((f, i) => getRowFlowKey(f, i));
+    const allSelected = pageKeys.length > 0 && pageKeys.every((k) => selectedFlowKeys.includes(k));
+    if (allSelected) {
+      setSelectedFlowKeys((prev) => prev.filter((k) => !pageKeys.includes(k)));
+    } else {
+      setSelectedFlowKeys((prev) => Array.from(new Set([...prev, ...pageKeys])));
+    }
+  };
+
+  const handlePreviewRetention = async () => {
+    setFlowActionMessage('');
+    const payload = {};
+    if (retentionStart && retentionEnd) {
+      payload.start_utc = new Date(retentionStart).toISOString();
+      payload.end_utc = new Date(retentionEnd).toISOString();
+    } else if (retentionDays !== '') {
+      payload.older_than_days = Number(retentionDays);
+    }
+    if (flowLifecycleFilter !== 'ALL') {
+      payload.lifecycle_state = flowLifecycleFilter;
+    }
+    try {
+      const res = await axios.post(
+        `${API_BASE_URL}/api/flows/retention-preview`,
+        payload,
+        { headers: getApiHeaders(), timeout: 8000 }
+      );
+      setRetentionPreview(res.data || null);
+    } catch (err) {
+      setRetentionPreview(null);
+      setFlowActionMessage(
+        err.response?.data?.error ||
+          (language === 'vi' ? 'Không thể xem trước phạm vi lưu giữ.' : 'Failed to preview retention scope.')
+      );
+    }
+  };
+
+  const handleConfirmDeleteFlows = async () => {
+    if (isDeletingFlows || !deleteConfirmMode) return;
+    setIsDeletingFlows(true);
+    setFlowActionMessage('');
+    const payload = {
+      confirm: true,
+      reason:
+        deleteConfirmMode === 'selected'
+          ? 'Operator deleted selected stored flow snapshot records'
+          : 'Operator executed stored flow retention cleanup',
+    };
+    if (deleteConfirmMode === 'selected') {
+      payload.flow_keys = selectedFlowKeys;
+    } else {
+      if (retentionStart && retentionEnd) {
+        payload.start_utc = new Date(retentionStart).toISOString();
+        payload.end_utc = new Date(retentionEnd).toISOString();
+      } else if (retentionDays !== '') {
+        payload.older_than_days = Number(retentionDays);
       }
-    };
-
-    fetchFlows();
-    const interval = setInterval(fetchFlows, 10000);
-
-    return () => {
-      mounted = false;
-      clearInterval(interval);
-    };
-  }, []);
+      if (flowLifecycleFilter !== 'ALL') {
+        payload.lifecycle_state = flowLifecycleFilter;
+      }
+    }
+    try {
+      const res = await axios.post(
+        `${API_BASE_URL}/api/flows/delete`,
+        payload,
+        { headers: getApiHeaders(), timeout: 10000 }
+      );
+      setFlowActionMessage(
+        language === 'vi'
+          ? `Đã xóa ${res.data?.deleted_count ?? 0} bản ghi lịch sử SQLite (đã ghi audit & tombstone; luật ONOS đang chạy không bị ảnh hưởng).`
+          : `Deleted ${res.data?.deleted_count ?? 0} SQLite history record(s) (audit & tombstone recorded; live ONOS rules unaffected).`
+      );
+      setSelectedFlowKeys([]);
+      setRetentionPreview(null);
+      setDeleteConfirmMode(null);
+      notifyActionsChanged();
+      await fetchStoredFlows();
+    } catch (err) {
+      setFlowActionMessage(
+        err.response?.data?.error ||
+          (language === 'vi' ? 'Xóa lịch sử bị từ chối hoặc lỗi xác thực.' : 'History deletion rejected or unauthorized.')
+      );
+    } finally {
+      setIsDeletingFlows(false);
+    }
+  };
 
   // Filter topology elements based on active_only vs all
   const filteredTopologyData = useMemo(() => {
@@ -657,102 +819,367 @@ sudo mn --topo single,3 --controller=remote,ip=127.0.0.1,port=6653 --switch ovsk
         {/* Real-time ONOS Flow Rules Table Card */}
         <OnosLiveFlows />
 
-        {/* Stored Flow Rules Table Card (SQLite History) */}
+        {/* Stored Flow Rules Table Card (SQLite OpenFlow Snapshot History) */}
         <div className="traffic-card stored-flows-card">
           <div className="card-header-bar">
             <div className="card-title-group">
               <h3 className="card-title">{t('trafficOverview.storedFlowsTitle')}</h3>
               <span className="card-badge-count">
-                {flowData.length} {t('common.records')}
+                {flowMeta.pagination?.total ?? flowData.length} {t('common.records')}
               </span>
+              <span className="topology-stat-pill" title={flowMeta.last_error || ''}>
+                {flowLoadError
+                  ? 'OFFLINE / STALE'
+                  : flowMeta.stale
+                    ? `${flowMeta.sync_status} (STALE)`
+                    : flowMeta.sync_status}
+              </span>
+              {flowMeta.last_synced_utc && (
+                <span className="last-updated-text">
+                  {language === 'vi' ? 'Đồng bộ:' : 'Synced:'} {formatVietnamTime(flowMeta.last_synced_utc)}
+                </span>
+              )}
             </div>
             <p className="card-subtitle-inline">
               {language === 'vi'
-                ? 'Cơ sở dữ liệu lưu trữ lịch sử các phiên lưu lượng mạng đã được ghi nhận vào SQLite.'
-                : 'Persistent SQLite database log of historical network flow sessions.'}
+                ? 'Lịch sử snapshot quy tắc luồng OpenFlow trong SQLite (khác với Live ONOS Flow Rules; xóa lịch sử không xóa luật đang chạy trên ONOS).'
+                : 'Persisted SQLite OpenFlow rule snapshot history (distinct from Live ONOS Flow Rules; deleting history does not remove active ONOS rules).'}
             </p>
           </div>
+
+          <div className="topology-controls-bar" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+            <div className="topology-status-group" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <select
+                aria-label={language === 'vi' ? 'Lọc vòng đời luồng' : 'Filter flow lifecycle'}
+                value={flowLifecycleFilter}
+                onChange={(e) => {
+                  setFlowLifecycleFilter(e.target.value);
+                  setFlowPage(1);
+                }}
+                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-color)' }}
+              >
+                <option value="ALL">
+                  {language === 'vi' ? `Tất cả (${flowMeta.counts?.total ?? flowData.length})` : `All (${flowMeta.counts?.total ?? flowData.length})`}
+                </option>
+                <option value="ACTIVE">
+                  {language === 'vi' ? `Đang hoạt động (${flowMeta.counts?.active ?? 0})` : `Active (${flowMeta.counts?.active ?? 0})`}
+                </option>
+                <option value="REMOVED">
+                  {language === 'vi' ? `Đã gỡ (${flowMeta.counts?.removed ?? 0})` : `Removed (${flowMeta.counts?.removed ?? 0})`}
+                </option>
+                <option value="HISTORICAL">
+                  {language === 'vi' ? `Lịch sử cũ (${flowMeta.counts?.historical ?? 0})` : `Historical (${flowMeta.counts?.historical ?? 0})`}
+                </option>
+              </select>
+              <input
+                type="text"
+                value={flowSearch}
+                onChange={(e) => {
+                  setFlowSearch(e.target.value);
+                  setFlowPage(1);
+                }}
+                placeholder={language === 'vi' ? 'Tìm IP, Switch, App ID...' : 'Search IP, Switch, App ID...'}
+                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border-color)', minWidth: 200 }}
+              />
+            </div>
+
+            <div className="topology-actions-group" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <button
+                type="button"
+                className="refresh-btn"
+                onClick={handleSyncFlowsNow}
+                disabled={syncingFlows}
+              >
+                {syncingFlows
+                  ? '...'
+                  : language === 'vi'
+                    ? '🔄 Đồng bộ ONOS'
+                    : '🔄 Sync ONOS'}
+              </button>
+              <button
+                type="button"
+                className="canvas-tool-btn"
+                onClick={() => setShowRetentionPanel((prev) => !prev)}
+              >
+                {language === 'vi' ? '🧹 Lưu giữ / Xóa theo thời gian' : '🧹 Retention / Time-Range'}
+              </button>
+              {selectedFlowKeys.length > 0 && (
+                <button
+                  type="button"
+                  className="canvas-tool-btn"
+                  style={{ borderColor: '#dc2626', color: '#dc2626' }}
+                  onClick={() => setDeleteConfirmMode('selected')}
+                >
+                  {language === 'vi'
+                    ? `🗑️ Xóa đã chọn (${selectedFlowKeys.length})`
+                    : `🗑️ Delete Selected (${selectedFlowKeys.length})`}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {showRetentionPanel && (
+            <div
+              style={{
+                padding: 12,
+                marginBottom: 12,
+                borderRadius: 8,
+                border: '1px solid var(--border-color)',
+                background: 'var(--bg-surface-subtle, #f8fafc)',
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 10,
+                alignItems: 'center',
+              }}
+            >
+              <label style={{ fontSize: 12.5 }}>
+                {language === 'vi' ? 'Cũ hơn (ngày): ' : 'Older than (days): '}
+                <input
+                  type="number"
+                  min="0"
+                  value={retentionDays}
+                  onChange={(e) => setRetentionDays(e.target.value)}
+                  style={{ width: 64, padding: '4px 6px', marginLeft: 4 }}
+                />
+              </label>
+              <label style={{ fontSize: 12.5 }}>
+                {language === 'vi' ? 'Từ: ' : 'Start: '}
+                <input
+                  type="datetime-local"
+                  value={retentionStart}
+                  onChange={(e) => setRetentionStart(e.target.value)}
+                  style={{ padding: '4px 6px' }}
+                />
+              </label>
+              <label style={{ fontSize: 12.5 }}>
+                {language === 'vi' ? 'Đến: ' : 'End: '}
+                <input
+                  type="datetime-local"
+                  value={retentionEnd}
+                  onChange={(e) => setRetentionEnd(e.target.value)}
+                  style={{ padding: '4px 6px' }}
+                />
+              </label>
+              <button type="button" className="canvas-tool-btn" onClick={handlePreviewRetention}>
+                {language === 'vi' ? 'Xem trước số bản ghi' : 'Preview Count'}
+              </button>
+              {retentionPreview && (
+                <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  {language === 'vi'
+                    ? `Khớp ${retentionPreview.matched_count} bản ghi SQLite (không xóa ONOS/audit)`
+                    : `Matches ${retentionPreview.matched_count} SQLite record(s) (ONOS/audit untouched)`}
+                </span>
+              )}
+              {retentionPreview && retentionPreview.matched_count > 0 && (
+                <button
+                  type="button"
+                  className="canvas-tool-btn"
+                  style={{ borderColor: '#dc2626', color: '#dc2626' }}
+                  onClick={() => setDeleteConfirmMode('retention')}
+                >
+                  {language === 'vi' ? 'Xóa lịch sử khớp điều kiện' : 'Delete Matched History'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {flowActionMessage && (
+            <div className="topology-hosts-notice" role="status" style={{ marginBottom: 10 }}>
+              {flowActionMessage}
+            </div>
+          )}
+
+          {deleteConfirmMode && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              style={{
+                padding: 14,
+                marginBottom: 12,
+                borderRadius: 8,
+                border: '1px solid #f59e0b',
+                background: '#fffbeb',
+                color: '#78350f',
+              }}
+            >
+              <p style={{ margin: '0 0 10px 0', fontSize: 13 }}>
+                <strong>{language === 'vi' ? 'Xác nhận xóa lịch sử SQLite:' : 'Confirm SQLite History Deletion:'}</strong>{' '}
+                {deleteConfirmMode === 'selected'
+                  ? language === 'vi'
+                    ? `Xóa ${selectedFlowKeys.length} bản ghi snapshot đã chọn? Thao tác này ghi nhận audit trail + tombstone chống replay và KHÔNG xóa luật OpenFlow đang chạy trên ONOS hay bảng Decision Logs.`
+                    : `Delete ${selectedFlowKeys.length} selected snapshot record(s)? This records an audit entry + replay-prevention tombstone and does NOT remove live ONOS flow rules or Decision Logs.`
+                  : language === 'vi'
+                    ? `Xóa ${retentionPreview?.matched_count ?? 0} bản ghi lịch sử theo bộ lọc lưu giữ? Luật ONOS đang chạy và nhật ký kiểm toán được bảo toàn.`
+                    : `Delete ${retentionPreview?.matched_count ?? 0} flow history record(s) matching the retention scope? Active ONOS rules and audit logs are preserved.`}
+              </p>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="canvas-tool-btn"
+                  style={{ background: '#dc2626', color: '#fff', borderColor: '#dc2626' }}
+                  onClick={handleConfirmDeleteFlows}
+                  disabled={isDeletingFlows}
+                >
+                  {isDeletingFlows ? '...' : language === 'vi' ? 'Xác nhận xóa lịch sử' : 'Confirm Delete History'}
+                </button>
+                <button
+                  type="button"
+                  className="canvas-tool-btn"
+                  onClick={() => setDeleteConfirmMode(null)}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </div>
+          )}
 
           {flowData.length === 0 ? (
             <div className="table-empty-box">
               <p>{t('trafficOverview.noStoredFlows')}</p>
             </div>
           ) : (
-            <div className="table-responsive-wrapper">
-              <table className="noc-flow-table">
-                <thead>
-                  <tr>
-                    <th style={{ minWidth: '130px' }}>{t('trafficOverview.tableHeaders.sourceIp')}</th>
-                    <th style={{ minWidth: '130px' }}>{t('trafficOverview.tableHeaders.destinationIp')}</th>
-                    <th style={{ minWidth: '90px' }}>{t('trafficOverview.tableHeaders.protocol')}</th>
-                    <th className="col-num" style={{ minWidth: '80px' }}>{t('trafficOverview.tableHeaders.priority')}</th>
-                    <th style={{ minWidth: '120px' }}>{t('trafficOverview.tableHeaders.appId')}</th>
-                    <th style={{ minWidth: '130px' }}>{t('trafficOverview.tableHeaders.deviceId')}</th>
-                    <th className="col-num" style={{ minWidth: '100px' }}>{t('trafficOverview.tableHeaders.bytes')}</th>
-                    <th className="col-num" style={{ minWidth: '95px' }}>{t('trafficOverview.tableHeaders.duration')}</th>
-                    <th className="col-num" style={{ minWidth: '95px' }}>{t('trafficOverview.tableHeaders.packets')}</th>
-                    <th style={{ minWidth: '90px' }}>{t('trafficOverview.tableHeaders.state')}</th>
-                    <th style={{ minWidth: '110px' }}>{t('trafficOverview.tableHeaders.output')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {flowData.map((flow, index) => {
-                    const isAdded = flow.state === 'ADDED' || flow.state === 'ACTIVE';
-                    return (
-                      <tr key={index}>
-                        <td>
-                          {flow.source_ip ? (
-                            <span className="flow-code-chip">{flow.source_ip}</span>
-                          ) : (
-                            <span className="dimmed-dash">—</span>
-                          )}
-                        </td>
-                        <td>
-                          {flow.destination_ip ? (
-                            <span className="flow-code-chip">{flow.destination_ip}</span>
-                          ) : (
-                            <span className="dimmed-dash">—</span>
-                          )}
-                        </td>
-                        <td>
-                          <span className="proto-pill">{flow.protocol || '—'}</span>
-                        </td>
-                        <td className="col-num font-mono">{flow.priority ?? '—'}</td>
-                        <td>
-                          <span className="app-id-tag app-id-normal">{flow.app_id || '—'}</span>
-                        </td>
-                        <td>
-                          <span className="device-id-chip" title={flow.device_id}>
-                            {flow.device_id || '—'}
-                          </span>
-                        </td>
-                        <td className="col-num font-mono">
-                          {Number(flow.bytes || 0).toLocaleString()}
-                        </td>
-                        <td className="col-num font-mono">{flow.duration || '0s'}</td>
-                        <td className="col-num font-mono">
-                          {Number(flow.packets || 0).toLocaleString()}
-                        </td>
-                        <td>
-                          <span className={`state-badge ${isAdded ? 'state-added' : 'state-pending'}`}>
-                            {flow.state || 'ACTIVE'}
-                          </span>
-                        </td>
-                        <td>
-                          {flow.output_port ? (
-                            <span className={`port-chip ${flow.output_port === 'CONTROLLER' ? 'port-controller' : 'port-normal'}`}>
-                              {flow.output_port}
+            <>
+              <div className="table-responsive-wrapper">
+                <table className="noc-flow-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: '36px' }}>
+                        <input
+                          type="checkbox"
+                          aria-label={language === 'vi' ? 'Chọn tất cả trên trang' : 'Select all on page'}
+                          checked={
+                            flowData.length > 0 &&
+                            flowData.every((f, i) => selectedFlowKeys.includes(getRowFlowKey(f, i)))
+                          }
+                          onChange={toggleSelectAllOnPage}
+                        />
+                      </th>
+                      <th style={{ minWidth: '125px' }}>{t('trafficOverview.tableHeaders.sourceIp')}</th>
+                      <th style={{ minWidth: '125px' }}>{t('trafficOverview.tableHeaders.destinationIp')}</th>
+                      <th style={{ minWidth: '85px' }}>{t('trafficOverview.tableHeaders.protocol')}</th>
+                      <th className="col-num" style={{ minWidth: '75px' }}>{t('trafficOverview.tableHeaders.priority')}</th>
+                      <th style={{ minWidth: '125px' }}>{t('trafficOverview.tableHeaders.appId')}</th>
+                      <th style={{ minWidth: '135px' }}>{t('trafficOverview.tableHeaders.deviceId')}</th>
+                      <th className="col-num" style={{ minWidth: '95px' }}>{t('trafficOverview.tableHeaders.bytes')}</th>
+                      <th className="col-num" style={{ minWidth: '85px' }}>{t('trafficOverview.tableHeaders.duration')}</th>
+                      <th className="col-num" style={{ minWidth: '85px' }}>{t('trafficOverview.tableHeaders.packets')}</th>
+                      <th style={{ minWidth: '90px' }}>{t('trafficOverview.tableHeaders.state')}</th>
+                      <th style={{ minWidth: '95px' }}>{language === 'vi' ? 'Vòng đời' : 'Lifecycle'}</th>
+                      <th style={{ minWidth: '105px' }}>{t('trafficOverview.tableHeaders.output')}</th>
+                      <th style={{ minWidth: '150px' }}>{language === 'vi' ? 'Quan sát cuối (UTC+7)' : 'Last Seen (UTC+7)'}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {flowData.map((flow, index) => {
+                      const fkey = getRowFlowKey(flow, index);
+                      const stateVal = flow.state || 'UNKNOWN';
+                      const isAdded = stateVal === 'ADDED';
+                      const lifecycle = flow.lifecycle_state || 'HISTORICAL';
+                      const bytesVal = flow.bytes !== undefined && flow.bytes !== null ? flow.bytes : null;
+                      const durVal = flow.duration_seconds !== undefined && flow.duration_seconds !== null ? flow.duration_seconds : null;
+                      const pktVal = flow.packets !== undefined && flow.packets !== null ? flow.packets : null;
+                      const outPort = flow.output_port || (Array.isArray(flow.output_ports) && flow.output_ports.length > 0 ? flow.output_ports.join(', ') : null);
+                      return (
+                        <tr key={fkey}>
+                          <td>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${fkey}`}
+                              checked={selectedFlowKeys.includes(fkey)}
+                              onChange={() => toggleSelectFlow(fkey)}
+                            />
+                          </td>
+                          <td>
+                            {flow.source_ip ? (
+                              <span className="flow-code-chip">{flow.source_ip}</span>
+                            ) : (
+                              <span className="dimmed-dash" title={flow.match_criteria || 'No IP match criterion'}>N/A</span>
+                            )}
+                          </td>
+                          <td>
+                            {flow.destination_ip ? (
+                              <span className="flow-code-chip">{flow.destination_ip}</span>
+                            ) : (
+                              <span className="dimmed-dash" title={flow.match_criteria || 'No IP match criterion'}>N/A</span>
+                            )}
+                          </td>
+                          <td>
+                            <span className="proto-pill">{flow.protocol || 'N/A'}</span>
+                          </td>
+                          <td className="col-num font-mono">{flow.priority ?? 'N/A'}</td>
+                          <td>
+                            <span className="app-id-tag app-id-normal">{flow.app_id || 'N/A'}</span>
+                          </td>
+                          <td>
+                            <span className="device-id-chip" title={flow.match_criteria || flow.device_id || ''}>
+                              {flow.device_id || 'N/A'}
                             </span>
-                          ) : (
-                            <span className="dimmed-dash">—</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                          </td>
+                          <td className="col-num font-mono">
+                            {bytesVal !== null ? Number(bytesVal).toLocaleString() : 'N/A'}
+                          </td>
+                          <td className="col-num font-mono">
+                            {durVal !== null ? `${durVal}s` : 'N/A'}
+                          </td>
+                          <td className="col-num font-mono">
+                            {pktVal !== null ? Number(pktVal).toLocaleString() : 'N/A'}
+                          </td>
+                          <td>
+                            <span className={`state-badge ${isAdded ? 'state-added' : 'state-pending'}`}>
+                              {stateVal}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`state-badge ${lifecycle === 'ACTIVE' ? 'state-added' : 'state-pending'}`}>
+                              {lifecycle}
+                            </span>
+                          </td>
+                          <td>
+                            {outPort ? (
+                              <span className={`port-chip ${outPort === 'CONTROLLER' ? 'port-controller' : 'port-normal'}`}>
+                                {outPort}
+                              </span>
+                            ) : (
+                              <span className="dimmed-dash">N/A</span>
+                            )}
+                          </td>
+                          <td className="font-mono" style={{ fontSize: 12 }}>
+                            {flow.last_seen_utc ? formatVietnamTime(flow.last_seen_utc) : 'N/A'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {flowMeta.pagination && flowMeta.pagination.total_pages > 1 && (
+                <div className="topology-controls-bar" style={{ marginTop: 10 }}>
+                  <span className="last-updated-text">
+                    {language === 'vi'
+                      ? `Trang ${flowMeta.pagination.page} / ${flowMeta.pagination.total_pages} (${flowMeta.pagination.total} bản ghi)`
+                      : `Page ${flowMeta.pagination.page} of ${flowMeta.pagination.total_pages} (${flowMeta.pagination.total} records)`}
+                  </span>
+                  <div className="topology-actions-group">
+                    <button
+                      type="button"
+                      className="canvas-tool-btn"
+                      disabled={flowPage <= 1}
+                      onClick={() => setFlowPage((p) => Math.max(1, p - 1))}
+                    >
+                      ← {language === 'vi' ? 'Trước' : 'Prev'}
+                    </button>
+                    <button
+                      type="button"
+                      className="canvas-tool-btn"
+                      disabled={flowPage >= flowMeta.pagination.total_pages}
+                      onClick={() => setFlowPage((p) => p + 1)}
+                    >
+                      {language === 'vi' ? 'Tiếp' : 'Next'} →
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>

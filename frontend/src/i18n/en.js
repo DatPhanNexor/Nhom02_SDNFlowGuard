@@ -240,7 +240,7 @@ export const en = {
       appId: 'App ID',
       deviceId: 'Device ID',
       bytes: 'Flow Bytes',
-      duration: 'Duration (ms)',
+      duration: 'Duration (s)',
       lifetime: 'Lifetime (s)',
       packets: 'Packets',
       state: 'State',
@@ -463,7 +463,7 @@ export const en = {
       securityEvents: 'Security Events',
       defenseDecisions: 'Defense Decisions',
       simulatedActions: 'Simulated / Enforced Actions',
-      enforcementModeTag: 'Mode: DRY_RUN (Safety Gate Staged)',
+      enforcementModeTag: 'Current defense mode: {mode}',
     },
     filters: {
       severity: 'Severity / Risk Level:',
@@ -584,6 +584,7 @@ export const en = {
     oversizedError: '⚠️ Question exceeds 1000 characters limit. Please shorten your inquiry.',
     emptyError: 'Please enter a question for assistance.',
     networkError: 'Unable to connect to SDNFlowGuard Assistant. Please check Backend status.',
+    noResponse: 'No response received from the system.',
     operatorLabel: 'Operator',
     assistantLabel: 'SDNFlowGuard Engine',
     quickStarters: {

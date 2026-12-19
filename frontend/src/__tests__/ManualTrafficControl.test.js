@@ -117,6 +117,29 @@ describe('ManualTrafficControl 5-Step Execution Workflow', () => {
     expect(srcInput.value).toBe('');
   });
 
+  test('rejected DRY_RUN shows Safety Gate rejection ahead of the simulation badge', async () => {
+    axios.post.mockResolvedValueOnce({ data: { status: 'REJECTED_BY_SAFETY_GATE', dry_run: true, executed: false, message: 'Protected gateway' } });
+    renderManualControl('en');
+    fireEvent.change(screen.getByPlaceholderText(/Enter Source IP/i), { target: { value: '10.0.0.254' } });
+    fireEvent.click(screen.getByText('Apply Network Policy'));
+    expect((await screen.findAllByText(/Protected gateway/)).length).toBeGreaterThan(0);
+    expect(screen.getByText(/REJECTED \(Rejected by Safety Gate Guardrails\)/i)).toBeInTheDocument();
+  });
+
+  test('duplicate clicks while submitting send only one request', async () => {
+    let finish;
+    axios.post.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    renderManualControl('en');
+    fireEvent.change(screen.getByPlaceholderText(/Enter Source IP/i), { target: { value: '10.0.0.2' } });
+    const submit = screen.getByText('Apply Network Policy');
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    expect(axios.post).toHaveBeenCalledTimes(1);
+    expect(submit).toBeDisabled();
+    finish({ data: { status: 'DRY_RUN', dry_run: true, executed: false, message: 'Simulated request' } });
+    expect((await screen.findAllByText('Simulated request')).length).toBeGreaterThan(0);
+  });
+
   test('rejects policy execution and displays clear validation error when Target Subject is not specified', () => {
     renderManualControl('en');
 

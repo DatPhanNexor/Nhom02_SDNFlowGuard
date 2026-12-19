@@ -7,6 +7,7 @@ import {
 } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
 import './AnomalyDetection.css';
+import { formatVietnamTime, parseUtcTimestamp, startPolling, notifyActionsChanged } from '../services/api';
 
 function AnomalyDetection() {
   const { language, t } = useLanguage();
@@ -26,11 +27,15 @@ function AnomalyDetection() {
   const [selectedAnomaly, setSelectedAnomaly] = useState(null);
   const [customActionIp, setCustomActionIp] = useState('');
   const [lastRefreshed, setLastRefreshed] = useState('');
+  const [loadError, setLoadError] = useState(false);
+  const [detectorStatus, setDetectorStatus] = useState(null);
 
-  const loadData = useCallback(() => {
+  const loadData = useCallback(async (signal) => {
+    const results = await Promise.allSettled([
     axios
-      .get(`${API_BASE_URL}/api/get-anomalies`, { timeout: 4500 })
+      .get(`${API_BASE_URL}/api/get-anomalies`, { timeout: 4500, signal })
       .then((response) => {
+        if (signal?.aborted) return;
         const data = response.data?.data || [];
         setAnomalies(data);
         setSelectedAnomaly((prev) => {
@@ -40,31 +45,38 @@ function AnomalyDetection() {
           }
           return prev;
         });
-      })
-      .catch(() => setAnomalies([]));
+      }),
 
     axios
-      .get(`${API_BASE_URL}/api/defense/evidence-correlation`, { timeout: 4500 })
+      .get(`${API_BASE_URL}/api/defense/evidence-correlation`, { timeout: 4500, signal })
       .then((response) => setEvidenceData(response.data?.data || null))
-      .catch(() => setEvidenceData(null));
+      .catch((error) => { setEvidenceData(null); throw error; }),
 
     axios
-      .get(`${API_BASE_URL}/api/defense/evaluate`, { timeout: 4500 })
+      .get(`${API_BASE_URL}/api/defense/evaluate`, { timeout: 4500, signal })
       .then((response) => setPolicyReport(response.data?.data || null))
-      .catch(() => setPolicyReport(null));
+      .catch((error) => { setPolicyReport(null); throw error; }),
 
-    setLastRefreshed(new Date().toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US'));
-  }, [language]);
+    axios
+      .get(`${API_BASE_URL}/api/detector-status`, { timeout: 4500, signal })
+      .then((response) => setDetectorStatus(response.data?.data || null))
+      .catch((error) => { setDetectorStatus(null); throw error; }),
+    ]);
+    if (signal?.aborted) return;
+    const failed = results.some((result) => result.status === 'rejected');
+    setLoadError(failed);
+
+    if (!failed) setLastRefreshed(formatVietnamTime(new Date()));
+  }, []);
 
   useEffect(() => {
-    loadData();
-    const interval = setInterval(loadData, 10000);
-    return () => clearInterval(interval);
+    return startPolling(loadData, 10000);
   }, [loadData]);
 
   const effectiveActionIp = useMemo(() => {
     return (customActionIp || selectedAnomaly?.source_ip || '').trim();
   }, [customActionIp, selectedAnomaly]);
+  const isLiveEnforcement = policyReport?.defense_mode === 'ACTIVE_ENFORCEMENT';
 
   const handleSelectAnomaly = (anomaly) => {
     setSelectedAnomaly(anomaly);
@@ -115,13 +127,23 @@ function AnomalyDetection() {
     axios
       .post(
         `${API_BASE_URL}/api/block`,
-        { srcIp: ipToBlock },
-        { headers: getApiHeaders() }
+        { srcIp: ipToBlock, dry_run: !isLiveEnforcement },
+        { headers: getApiHeaders(), timeout: 15000 }
       )
       .then((response) => {
-        setStatusMessage(response.data?.message || (language === 'vi' ? 'Chính sách đã được thẩm định qua Safety Gate (DRY_RUN).' : 'Policy evaluated via Safety Gate (DRY_RUN).'));
+        setStatusMessage(
+          response.data?.message ||
+            (isLiveEnforcement
+              ? language === 'vi'
+                ? 'Đã thực thi luật chặn OpenFlow trên ONOS controller.'
+                : 'OpenFlow block rule enforced on ONOS controller.'
+              : language === 'vi'
+                ? 'Chính sách đã được thẩm định qua Safety Gate (DRY_RUN).'
+                : 'Policy evaluated via Safety Gate (DRY_RUN).')
+        );
         setShowBlockModal(false);
         setBlockIp('');
+        notifyActionsChanged();
       })
       .catch((error) => {
         setStatusMessage(
@@ -143,13 +165,14 @@ function AnomalyDetection() {
     axios
       .post(
         `${API_BASE_URL}/api/redirectHoney`,
-        { srcIp: ipToRedirect },
-        { headers: getApiHeaders() }
+        { srcIp: ipToRedirect, dry_run: !isLiveEnforcement },
+        { headers: getApiHeaders(), timeout: 15000 }
       )
       .then((response) => {
         setStatusMessage(response.data?.message || (language === 'vi' ? 'Đã lập lịch chuyển hướng Honeypot qua Safety Gate.' : 'Honeypot redirection scheduled via Safety Gate.'));
         setShowHoneypotModal(false);
         setRedirectIp('');
+        notifyActionsChanged();
       })
       .catch((error) => {
         setStatusMessage(
@@ -176,21 +199,37 @@ function AnomalyDetection() {
               log.client?.ip === ip ||
               log.server?.ip === ip ||
               log.host?.ip?.includes(ip) ||
-              log.client_ip === ip
+              log.client_ip === ip ||
+              log.source_ip === ip ||
+              log.source?.ip === ip ||
+              log.destination_ip === ip ||
+              (Array.isArray(log.host_ips) && log.host_ips.includes(ip)) ||
+              indexName === 'sdnflowguard-events-*'
             ) {
+              const observedSourceIp =
+                log.source?.ip ||
+                log.client?.ip ||
+                log.source_ip ||
+                log.client_ip ||
+                (Array.isArray(log.host_ips) && log.host_ips.length === 1 ? log.host_ips[0] : null) ||
+                'N/A';
+              const attrTag =
+                log.attribution_status && log.attribution_status !== 'EXPLICIT_IP'
+                  ? ` [${log.attribution_status}]`
+                  : '';
               let detail = {
                 timestamp: log['@timestamp'] || '-',
-                source_ip: ip,
+                source_ip: observedSourceIp,
                 log_type: indexName,
                 description:
-                  log.event?.action ||
-                  log.question_name ||
-                  log.message ||
-                  (language === 'vi' ? 'Không có mô tả' : 'No description'),
+                  (log.event?.action ||
+                    log.question_name ||
+                    log.message ||
+                    (language === 'vi' ? 'Không có mô tả' : 'No description')) + attrTag,
                 destination_ip: log.destination?.ip || 'N/A',
                 protocol: log.network?.transport || log.protocol || 'N/A',
-                bytes: log.network?.bytes || 'N/A',
-                packets: log.network?.packets || 'N/A',
+                bytes: log.network?.bytes ?? 'N/A',
+                packets: log.network?.packets ?? 'N/A',
               };
               consolidatedDetails.push(detail);
             }
@@ -226,9 +265,9 @@ function AnomalyDetection() {
             </p>
           </div>
           <div className="anomaly-header-badges">
-            <span className="telemetry-badge telemetry-online">
+            <span className="telemetry-badge">
               <span className="pulsing-dot" />
-              {language === 'vi' ? 'Giám sát: TRỰC TUYẾN' : 'Detection: ONLINE'}
+              {loadError ? 'OFFLINE / STALE' : lastRefreshed ? 'API: ONLINE' : 'CHECKING'}
             </span>
             <span className="telemetry-badge">
               📡 {language === 'vi' ? 'Nguồn: ONOS + SIEM + SQLite' : 'Source: ONOS + SIEM + SQLite'}
@@ -245,6 +284,14 @@ function AnomalyDetection() {
         </div>
 
         {/* Global Notification Banner */}
+        {loadError && <div role="alert">Không tải được dữ liệu mới. Các bản ghi đang hiển thị có thể đã cũ.</div>}
+        {detectorStatus && (
+          <div className="status-notification-banner" role="status">
+            <span className="notification-text">
+              {detectorStatus.message} · {detectorStatus.samples_analyzed || 0} samples · {formatVietnamTime(detectorStatus.last_analysis_utc)}
+            </span>
+          </div>
+        )}
         {statusMessage && (
           <div className="status-notification-banner" role="alert">
             <span className="notification-icon">ℹ️</span>
@@ -469,7 +516,7 @@ function AnomalyDetection() {
                 {anomalies.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="table-empty-cell">
-                      {t('common.noData')}
+                      {detectorStatus?.message || 'Monitoring active - No new anomalies detected'}
                     </td>
                   </tr>
                 ) : (
@@ -491,7 +538,10 @@ function AnomalyDetection() {
                             aria-label={`Select anomaly ${anomaly.source_ip}`}
                           />
                         </td>
-                        <td className="font-mono text-muted">{anomaly.timestamp}</td>
+                        <td className="font-mono text-muted">
+                          {formatVietnamTime(anomaly.timestamp)}
+                          <small style={{ display: 'block' }}>{anomaly.provenance || (anomaly.test_only ? 'TEST' : Date.now() - parseUtcTimestamp(anomaly.timestamp).getTime() > 15 * 60 * 1000 ? 'HISTORICAL' : 'LIVE')} — {anomaly.test_only ? 'controlled validation data' : 'candidate event, not a confirmed attack'}</small>
+                        </td>
                         <td>
                           <span className="flow-code-chip">{anomaly.source_ip}</span>
                         </td>
@@ -550,7 +600,11 @@ function AnomalyDetection() {
                 🛡️ {t('anomalyDetection.safetyGateActive')}
               </span>
               <span className="defense-mode-pill">
-                {t('anomalyDetection.defenseModeSimulated')}
+                {isLiveEnforcement
+                  ? language === 'vi'
+                    ? 'THỰC THI THẬT (ACTIVE_ENFORCEMENT)'
+                    : 'LIVE ENFORCEMENT (ACTIVE)'
+                  : t('anomalyDetection.defenseModeSimulated')}
               </span>
             </div>
             <span className="meta-text">
@@ -561,9 +615,13 @@ function AnomalyDetection() {
           </div>
 
           <p className="card-subtitle-inline" style={{ marginBottom: 16 }}>
-            {language === 'vi'
-              ? 'Mọi thao tác phòng thủ đều được kiểm duyệt bởi Safety Gate. Trong chế độ DRY_RUN, các quyết định sẽ được lưu vết kiểm toán và mô phỏng trên controller mà không làm gián đoạn dataplane.'
-              : 'All enforcement operations are protected by Safety Gate. Under DRY_RUN mode, decisions are audited and staged on the controller without impacting dataplane stability.'}
+            {isLiveEnforcement
+              ? language === 'vi'
+                ? 'Chế độ ACTIVE_ENFORCEMENT đang bật: Sau khi Safety Gate xác thực mục tiêu không thuộc hạ tầng được bảo vệ, luật OpenFlow/ACL sẽ được nạp trực tiếp xuống ONOS controller.'
+                : 'ACTIVE_ENFORCEMENT active: After Safety Gate clears non-infrastructure targets, OpenFlow/ACL rules are deployed directly to the ONOS controller.'
+              : language === 'vi'
+                ? 'Mọi thao tác phòng thủ đều được kiểm duyệt bởi Safety Gate. Trong chế độ DRY_RUN, các quyết định sẽ được lưu vết kiểm toán và mô phỏng trên controller mà không làm gián đoạn dataplane.'
+                : 'All enforcement operations are protected by Safety Gate. Under DRY_RUN mode, decisions are audited and staged on the controller without impacting dataplane stability.'}
           </p>
 
           {/* Action Context Preview Panel */}
@@ -576,7 +634,7 @@ function AnomalyDetection() {
                   className="target-ip-input font-mono"
                   value={effectiveActionIp}
                   onChange={(e) => setCustomActionIp(e.target.value)}
-                  placeholder="vd: 10.0.0.2"
+                  placeholder={language === 'vi' ? 'vd: 10.0.0.2' : 'e.g., 10.0.0.2'}
                 />
                 {selectedAnomaly && (
                   <span className="selected-event-hint">
@@ -591,7 +649,7 @@ function AnomalyDetection() {
               <div className="action-preview-box font-mono">
                 <code>
                   {effectiveActionIp
-                    ? `[SAFETY GATE STAGING] flow_rule: match={dl_type:0x800, nw_src:${effectiveActionIp}} priority=50000 mode=DRY_RUN`
+                    ? `[${isLiveEnforcement ? 'LIVE ONOS ACL' : 'SAFETY GATE STAGING'}] flow_rule: match={dl_type:0x800, nw_src:${effectiveActionIp}} priority=${isLiveEnforcement ? 29999 : 50000} mode=${policyReport?.defense_mode || 'DRY_RUN'}`
                     : t('anomalyDetection.noEventSelected')}
                 </code>
               </div>
@@ -662,7 +720,7 @@ function AnomalyDetection() {
                   className="modal-input font-mono"
                   value={blockIp}
                   onChange={(e) => setBlockIp(e.target.value)}
-                  placeholder="vd: 10.0.0.2"
+                  placeholder={language === 'vi' ? 'vd: 10.0.0.2' : 'e.g., 10.0.0.2'}
                   autoFocus
                 />
               </div>
@@ -709,7 +767,7 @@ function AnomalyDetection() {
                   className="modal-input font-mono"
                   value={ignoreIp}
                   onChange={(e) => setIgnoreIp(e.target.value)}
-                  placeholder="vd: 10.0.0.2"
+                  placeholder={language === 'vi' ? 'vd: 10.0.0.2' : 'e.g., 10.0.0.2'}
                   autoFocus
                 />
               </div>
@@ -756,7 +814,7 @@ function AnomalyDetection() {
                   className="modal-input font-mono"
                   value={redirectIp}
                   onChange={(e) => setRedirectIp(e.target.value)}
-                  placeholder="vd: 10.0.0.2"
+                  placeholder={language === 'vi' ? 'vd: 10.0.0.2' : 'e.g., 10.0.0.2'}
                   autoFocus
                 />
               </div>
@@ -807,7 +865,7 @@ function AnomalyDetection() {
                       {flowDetails.length > 0 ? (
                         flowDetails.map((detail, index) => (
                           <tr key={index}>
-                            <td className="font-mono text-muted">{detail.timestamp}</td>
+                            <td className="font-mono text-muted">{formatVietnamTime(detail.timestamp)}</td>
                             <td><span className="flow-code-chip">{detail.source_ip}</span></td>
                             <td><span className="device-id-chip">{detail.log_type}</span></td>
                             <td style={{ fontSize: 12.5 }}>{detail.description}</td>

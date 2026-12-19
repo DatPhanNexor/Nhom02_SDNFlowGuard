@@ -8,6 +8,7 @@ try:
 except ImportError:
     from database import init_db, save_event
     from decision import process_event
+from sdnflowguard.interfaces.http.security import check_api_key
 
 app = Flask(__name__)
 
@@ -33,6 +34,10 @@ def _validate_webhook_event(data):
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
+    authorized, auth_err = check_api_key(request.headers)
+    if not authorized:
+        return {"error": auth_err}, 401
+
     data = request.get_json(silent=True)
     if not data:
         return {"message": "No data received"}, 400
@@ -45,8 +50,8 @@ def webhook():
         save_event(data)
         actions = process_event(data)
         return {"message": "Event processed successfully", "actions": actions}, 200
-    except Exception as exc:
-        return {"message": "Failed to process event", "error": str(exc)}, 500
+    except Exception:
+        return {"message": "Failed to process event", "error": "Internal webhook processing error"}, 500
 
 
 def run_webhook():

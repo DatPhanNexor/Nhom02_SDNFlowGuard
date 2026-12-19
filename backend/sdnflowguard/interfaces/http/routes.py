@@ -97,26 +97,26 @@ def api_defense_safety_check():
 
     payload = request.get_json(silent=True) or {}
     action_type = str(payload.get("action_type") or "block_ip")
+    op_auth = is_operator_authenticated(request.headers)
     verdict = evaluate_control_action_safety_use_case(
         action_type=action_type,
         target_ip=payload.get("ip"),
         target_device_id=payload.get("device_id") or "of:0000000000000001",
         target_port=str(payload.get("port")) if payload.get("port") is not None else None,
         explicit_dry_run=payload.get("dry_run"),
-        operator_approved=bool(payload.get("operator_approved", False)),
+        operator_approved=op_auth and bool(payload.get("operator_approved", False)),
         manual_operator_override=bool(payload.get("manual_operator_override", True)),
-        operator_authenticated=is_operator_authenticated(request.headers),
+        operator_authenticated=op_auth,
         test_only=bool(payload.get("test_only", False)),
-        source_ip_attributed=bool(payload.get("source_ip_attributed", False)),
-        historical_alert_correlation_verified=bool(
-            payload.get("historical_alert_correlation_verified", False)
-        ),
+        source_ip_attributed=False,
+        historical_alert_correlation_verified=False,
     )
     return (
         jsonify(
             {
                 "request_id": generate_request_id(),
                 "status": "SUCCESS",
+                "simulation_only": True,
                 "verdict": verdict,
             }
         ),

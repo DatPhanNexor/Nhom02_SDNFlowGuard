@@ -1,3 +1,5 @@
+> **Superseded by:** [FINAL_DEMO_RUNBOOK.md](../operations/FINAL_DEMO_RUNBOOK.md)
+
 # SDNFlowGuard — Complete Demonstration & Defense Verification Runbook
 ## Học phần: Chuyên đề - Hệ thống mạng và bảo mật
 ## Đề tài: Nghiên cứu và triển khai phòng thủ mạng tự động qua SDN tích hợp giám sát bằng ELK Stack

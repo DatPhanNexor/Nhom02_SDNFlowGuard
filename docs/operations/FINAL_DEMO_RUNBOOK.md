@@ -1,114 +1,75 @@
-# SDNFlowGuard V21 — Sổ tay Hướng dẫn Trình diễn Thực nghiệm (Final Demonstration Runbook)
+# SDNFlowGuard — Hướng dẫn demo an toàn 3–5 phút
 
-**Học phần:** Chuyên đề - Hệ thống mạng và bảo mật  
-**Đề tài:** Nghiên cứu và triển khai phòng thủ mạng tự động qua SDN tích hợp giám sát bằng ELK Stack  
-**Tổ chức:** Khoa Công nghệ Thông tin - Trường Đại học Giao thông Vận tải TP.HCM (UTH)  
-**Tác giả:** Nhóm 02  
-**Phiên bản:** Release Candidate V21  
-**Mục tiêu:** Hướng dẫn các thành viên trong nhóm thực hiện bài thuyết trình và trình diễn thực nghiệm (Live Demo) trực tiếp trước Hội đồng chấm chuyên đề một cách mạch lạc, thuyết phục và an toàn.
+Giữ `DRY_RUN` trong toàn bộ buổi demo. Số liệu phải đọc từ hệ thống đang chạy; các ảnh và báo cáo tháng 11 là bằng chứng lịch sử. Vượt ngưỡng PPS chỉ là ứng viên cảnh báo, chưa xác nhận tấn công.
 
----
+## Chuẩn bị
 
-## 1. Danh mục Địa chỉ Truy cập Dịch vụ (Service Access Directory)
+Chạy tại `D:\Project\Nhom02_SDNFlowGuard`:
 
-| Phân hệ / Dịch vụ | Địa chỉ URL truy cập | Tài khoản / Mật khẩu | Chức năng chính |
-|---|---|---|---|
-| **Frontend Operations Dashboard** | `http://localhost:3000` | N/A (Giao diện mở) | Bảng điều khiển trung tâm 7 phân hệ của SDNFlowGuard. |
-| **ONOS Controller Web GUI** | `http://localhost:8181/onos/ui` | `onos` / `rocks` | Giám sát đồ thị topo mạng, switch, host và luồng OpenFlow 1.3. |
-| **Kibana Observability Dashboard** | `http://localhost:5601` | N/A (Mặc định mở) | Khám phá và trực quan hóa telemetry từ Elasticsearch. |
-| **Backend API Technical Reference** | `http://localhost:5000/docs` | N/A | Tài liệu đặc tả các REST API endpoints của Flask Backend. |
-| **Elasticsearch Cluster REST** | `http://localhost:9200` | N/A (HTTP REST JSON) | Kiểm tra sức khỏe cụm phân tán Elasticsearch. |
-| **Logstash Ingestion Webhook** | `http://localhost:18080` | N/A (HTTP POST) | Cổng tiếp nhận telemetry và sự kiện bất thường từ ONOS. |
-| **ONOS OpenFlow Southbound** | `127.0.0.1:6653` | Giao thức TCP OpenFlow 1.3 | Cổng kết nối southbound của các switch OVS Mininet. |
-
----
-
-## 2. Kiểm tra Tiền trạm trước Buổi Báo cáo (Pre-flight Inspection)
-
-Trước khi bắt đầu bài thuyết trình 5 phút, mở PowerShell tại thư mục gốc `D:\Project\Nhom02_SDNFlowGuard` và chạy 2 lệnh kiểm tra nhanh:
-
-### Bước 2.1. Kiểm tra 7 cổng mạng dịch vụ:
 ```powershell
+docker compose ps
 powershell -ExecutionPolicy Bypass -File scripts\manage.ps1 check
-```
-*Kết quả kỳ vọng:* Toàn bộ 7 cổng dịch vụ (3000, 5000, 8181, 6653, 9200, 5601, 18080) báo `[ONLINE]`, CSDL SQLite hash báo `[PASS]`, và Overall Status báo `READY`.
-
-### Bước 2.2. Kiểm tra hạ tầng mạng Mininet:
-```powershell
 powershell -ExecutionPolicy Bypass -File scripts\manage.ps1 status-topo
 ```
-*Kết quả kỳ vọng:* Báo `Active Switches: 6`, `Active Hosts: 9`, `Directed Links: 10`, `[HEALTHY] Full 6-switch reference topology active and discovered`.
 
----
+Cần đủ 6 container và kiểm tra API, dataplane, collector, độ mới telemetry; cổng TCP mở chưa đủ kết luận READY. Collector cổng chạy duy nhất trong backend, lấy mẫu mỗi 5 giây; không chạy thêm collector thủ công. Topology tham chiếu có 6 switch available, 9 host có attachment hợp lệ, 10 directed links (5 liên kết vật lý). Nếu topology chưa chạy, dùng `scripts\manage.ps1 start-topo`, rồi kiểm tra lại. Không chạy thêm một bản Mininet hoặc collector song song.
 
-## 3. Kịch bản Trình diễn 6 Bước trước Hội đồng (Step-by-Step Demo Scenarios)
+Backend và collector lưu UTC ISO 8601; SQLite cũ do CURRENT_TIMESTAMP tạo được đọc là UTC. UI/PDF hiển thị `dd/MM/yyyy HH:mm:ss UTC+7`. Không chỉnh dữ liệu lịch sử để đổi múi giờ.
 
-### KỊCH BẢN 1: Giám sát Tôpô Mạng SDN Thời gian thực (Traffic Overview & ONOS Topology)
-1. **Thao tác:** Mở trình duyệt tại `http://localhost:3000/traffic-overview`.
-2. **Thuyết minh:**
-   - Hệ thống phát hiện mạng SDN gồm 6 switch OpenFlow 1.3 và 9 trạm làm việc (hosts) được bố trí theo cấu trúc cây phân tầng (Core switches `s1`, `s2` và Distribution switches `s3` đến `s6`).
-   - Mở đồng thời tab `http://localhost:8181/onos/ui` (đăng nhập `onos`/`rocks`, nhấn phím `H` và `/` để hiện đồ thị và nhãn host) để chứng minh tính đồng bộ 100% giữa giao diện ứng dụng và bộ điều khiển controller ONOS.
-   - Bảng **Live ONOS Flow Rules** bên dưới hiển thị đúng 24 luật luồng đang nạp trên các switch. Giải thích rõ: Các luật thuộc Core Controller (`org.onosproject.core`) khớp theo `ETH_TYPE` nên các cột IP hiển thị `--` là hoàn toàn đúng bản chất kỹ thuật OpenFlow 1.3, không hề có dữ liệu giả mạo.
+## Demo 1 — Docker, Dashboard và Traffic Overview (40 giây)
 
-### KỊCH BẢN 2: Truyền thông Mạng Cơ sở & Thu thập Telemetry (Normal Traffic & ELK Ingestion)
-1. **Thao tác:** Trên máy trạm, mở terminal kiểm tra lệnh ping giữa các host Mininet:
-   ```powershell
-   wsl.exe -d Ubuntu-26.04 -u root bash -c "mnexec -a 4413 ping -c 3 10.0.0.2"
-   ```
-2. **Thuyết minh:**
-   - Host `h1` (`10.0.0.1`) gửi 3 gói tin ICMP tới Host `h2` (`10.0.0.2`) với tỷ lệ mất gói 0%, thời gian trễ RTT trung bình 15.5 ms.
-   - Chuyển sang tab **Kibana Discover** (`http://localhost:5601`): Chọn chỉ mục `sdnflowguard-events-*`.
-   - Chỉ cho Hội đồng thấy 145 tài liệu đo đạc đã được thu thập: 106 bản ghi đo thông lượng cổng switch (`sdn_port_traffic`) và 11 bản ghi cảnh báo an ninh (`sdn_anomaly_alert`).
+Mở `http://localhost:3000/`, rồi `/traffic-overview`. Quan sát dữ liệu tự cập nhật, trạng thái dịch vụ và thời gian cập nhật. Đối chiếu ONOS tại `http://localhost:8181/onos/ui`; số flow thay đổi theo lưu lượng, không mặc định 24.
 
-### KỊCH BẢN 3: Phân tích Gói tin & Đối chiếu Nhận dạng Host (Step 64 Host Evidence Correlation)
-1. **Thao tác:** Chuyển sang trang **Anomaly Detection** (`http://localhost:3000/anomaly-detection`).
-2. **Thuyết minh:**
-   - Trình bày điểm độc đáo của đề tài: Trong mạng SDN, một cảnh báo lưu lượng tăng cao trên cổng switch (`Port Anomaly`) **chưa đủ để khẳng định host gắn vào cổng đó là kẻ tấn công** (`Attached Host != Attacker`).
-   - Phân hệ Step 64 thực hiện đối chiếu 2 tầng: Bóc tách gói tin capture thực tế (`observed_source_mac`, `observed_source_ip`) và đối sánh với danh bạ Host của ONOS.
-   - Kết quả: Hệ thống đưa ra quyết định `OBSERVE` (Tiếp tục giám sát), không chặn nhầm máy trạm hợp lệ, thể hiện tính cẩn trọng và chuẩn mực an toàn cao của giải pháp.
+Nói: “Đây là topology và bộ đếm lấy từ ONOS. Hệ thống cập nhật gần thời gian thực theo chu kỳ; trạng thái cũ hoặc mất kết nối phải hiển thị rõ.”
 
-### KỊCH BẢN 4: Mô phỏng Can thiệp Phòng thủ & Safety Gate (DRY_RUN Defense Intervention)
-1. **Thao tác:** Chuyển sang trang **Manual Traffic Control** (`http://localhost:3000/manual-control`).
-2. **Thực hiện:**
-   - Chọn hành động: `Block Traffic (Drop)`.
-   - Nhập Source IP: `10.0.0.2` (hoặc `10.0.0.2/32`).
-   - Nhấn **Apply Network Policy**.
-3. **Thuyết minh:**
-   - Hệ thống phản hồi tức thì với huy hiệu xanh: `[DRY_RUN] Simulated block traffic for 10.0.0.2/32 (no ONOS change)`.
-   - Xem trước luật luồng (Policy Preview): Thể hiện đầy đủ cấu trúc JSON gồm selector `IPV4_SRC: 10.0.0.2/32` và treatment `DROP`.
-   - Nhấn mạnh trước Hội đồng: Hệ thống hoạt động ở chế độ `DRY_RUN`, Safety Gate đánh giá tính hợp lệ nhưng **không cài luật DROP thật xuống switch**, nhờ đó mạng Mininet không bị mất kết nối ngoài ý muốn trong quá trình vận hành thử nghiệm.
+## Demo 2 — Kết nối h1 đến h2 (20 giây)
 
-### KỊCH BẢN 5: Kiểm toán Quyết định & Lưu vết Hành động (Decision Logs & Audit Trail)
-1. **Thao tác:** Chuyển sang trang **Decision Logs** (`http://localhost:3000/decision-logs`).
-2. **Thuyết minh:**
-   - Mọi hành vi can thiệp hoặc mô phỏng đều được ghi vết kiểm toán minh bạch trong cơ sở dữ liệu SQLite.
-   - Hệ thống quản lý 89 quyết định can thiệp lịch sử, phân định rõ ràng giữa các hành động tự động (`Automated`) và can thiệp từ quản trị viên (`Admin`).
+Lấy PID hiện tại của h1, không sao chép PID từ ảnh cũ:
 
-### KỊCH BẢN 6: Trung tâm Báo cáo An ninh & Xuất PDF Pháp chứng (Security Reports & Audit Center)
-1. **Thao tác:** Chuyển sang trang **Security & Traffic Reports** (`http://localhost:3000/reports`).
-2. **Thực hiện & Thuyết minh:**
-   - Giải thích thiết kế V20/V21: Trang được xây dựng theo chuẩn trung tâm điều hành SOC với 4 thẻ KPI động và thanh công cụ đa tầng.
-   - Khi ở bộ lọc mặc định `Last 30 Days`: Bảng hiển thị thông báo Empty State chuyên nghiệp với số liệu 0 sự cố, phản ánh trung thực rằng trong 30 ngày qua không có sự cố mạng nào ngoài tầm kiểm soát trong phòng lab.
-   - Nhấn nút **"Xem toàn bộ lịch sử (All Time)"**: Toàn bộ 8 sự kiện bất thường và 89 quyết định phòng thủ lịch sử lập tức hiển thị.
-   - Lọc theo khoảng thời gian đề tài: Chọn `Range: Custom Range`, nhập từ ngày `24/10/2026` đến `24/11/2026`, nhấn `Apply Filters`.
-   - Nhấn nút **"Download PDF Report"**: Tải về tệp PDF A4 chuẩn pháp chứng. Mở tệp PDF lên để Hội đồng quan sát tiêu đề báo cáo, bảng dữ liệu phân trang, zebra shading và số trang `Page X of Y`.
+```powershell
+$h1 = @(wsl -d Ubuntu-26.04 -u root -- pgrep -f '^bash.*mininet:h1$')
+if ($h1.Count -ne 1) { throw 'Can dung mot namespace h1 dang chay' }
+wsl -d Ubuntu-26.04 -u root -- mnexec -a $h1[0].Trim() ping -c 5 -W 2 10.0.0.2
+```
 
----
+Nói: “Đây là kết quả ICMP thực tế giữa hai host. Kỳ vọng 5 gói gửi, 5 nhận, 0% mất gói khi lab khỏe.”
 
-## 4. Hướng dẫn Chụp ảnh Minh chứng Bổ sung (Hình 4.13 & 4.14)
+## Demo 3 — ELK và Anomaly Detection (45 giây)
 
-Để hoàn thiện phụ lục báo cáo học phần:
-- **Hình 4.13:** Truy cập `http://localhost:3000/reports`, chọn `Dataset: SDN Defense Decisions`, chọn `Time Range: Custom Range` (`24/10/2026` đến `24/11/2026`), nhấn `Apply Filters`. Dùng công cụ Snipping Tool chụp toàn màn hình trình duyệt.
-- **Hình 4.14:** Nhấn nút **Download PDF Report**, mở tệp PDF vừa tải trong trình duyệt hoặc Adobe Acrobat, phóng to vừa vặn khổ trang và chụp lại trang 1 của tài liệu.
+Mở `http://localhost:5601/app/discover`, chọn Data View `sdnflowguard-events-*` với time field `@timestamp`, KQL `event_type: "sdn_port_traffic"`, Last 15 minutes, Refresh every 10 seconds. Kiểm tra timestamp mới xuất hiện.
 
----
+Kibana 8.15.1 hỗ trợ các thiết lập trong **Stack Management → Advanced Settings → Space Settings**:
+- `dateFormat:tz`: `Asia/Ho_Chi_Minh`.
+- `dateFormat`: `DD/MM/YYYY HH:mm:ss [UTC+7]`.
+- `timepicker:timeDefaults`: `{"from":"now-15m","to":"now"}`.
+- `timepicker:refreshIntervalDefaults`: `{"pause":false,"value":10000}`.
 
-## 5. Quy trình Ứng phó Sự cố Khẩn cấp trong Buổi Báo cáo (Troubleshooting & Emergency Rollback)
+Tab Discover đang mở hoặc saved search có thể giữ khoảng thời gian riêng; chọn lại Last 15 minutes và bật refresh. Today theo ngày Việt Nam; khoảng tùy chỉnh 00:00 Việt Nam tương ứng 17:00 UTC ngày trước. `@timestamp` trong Elasticsearch vẫn UTC. Tham khảo [Advanced Settings của Kibana 8.15](https://www.elastic.co/guide/en/kibana/8.15/advanced-options.html).
 
-| Hiện tượng | Nguyên nhân có thể | Thao tác xử lý khẩn cấp (dưới 10 giây) |
-|---|---|---|
-| **Mất kết nối Backend (Badge Offline)** | Container backend bị treo hoặc khởi động lại | Mở PowerShell chạy: `docker restart sdnflowguard-backend` |
-| **ONOS không nhận đủ 6 switch** | Mininet topology trong WSL2 bị dừng | Mở PowerShell chạy: `powershell -File scripts\manage.ps1 start-topo` |
-| **Giao diện React không cập nhật** | Cache trình duyệt lưu trữ bundle cũ | Nhấn tổ hợp phím `Ctrl + F5` hoặc `Ctrl + Shift + R` để tải lại trang trắng bộ nhớ đệm |
-| **Tải PDF báo lỗi 500** | Lỗi định dạng ngày tùy chọn sai logic | Nhấn nút `Reset Filters` trên thanh công cụ để đưa về cấu hình chuẩn `Last 30 Days` |
-| **Kibana báo lỗi kết nối Elasticsearch** | Cụm Elasticsearch đang khởi động lại chỉ mục | Chờ 10 giây hoặc kiểm tra: `curl http://localhost:9200/_cluster/health` |
+Mở `/anomaly-detection`, xem tuổi dữ liệu và nguồn bằng chứng. `HISTORICAL_ALERT_CORRELATION_NOT_VERIFIED` nghĩa là chưa xác minh tương quan cảnh báo lịch sử với bằng chứng đang xem; không đồng nghĩa đã nhận diện kẻ tấn công.
+
+Nói: “Telemetry mới là đo đạc thực tế. Cảnh báo PPS và host attachment chưa đủ xác nhận nguồn tấn công; thiếu bằng chứng thì hệ thống tiếp tục quan sát.”
+
+## Demo 4 — DRY_RUN, Safety Gate và rollback (60 giây)
+
+Mở `http://localhost:3000/manual-traffic-control`, giữ Dry-Run bật:
+1. Block `10.0.0.2`, prefix `32`: xem policy preview và `executed: false`.
+2. Block `10.0.0.254`: phải bị Safety Gate từ chối, hiển thị lý do bảo vệ gateway.
+3. Rollback `10.0.0.2`: kiểm tra `ROLLBACK_SIMULATED`, `dry_run: true`, `executed: false`.
+4. Chạy lại lệnh ping 5 gói ở Demo 2.
+
+Nói: “Đây là mô phỏng chính sách. Safety Gate từ chối bảo vệ gateway. Rollback cũng là mô phỏng và không xóa luật thật. Ping chứng minh mạng vẫn liên lạc, không chứng minh đã chặn hoặc khôi phục lưu lượng thật.”
+
+Selector TCP không kiểm soát ICMP ping; chỉ giải thích đúng giao thức xuất hiện trong policy preview.
+
+## Demo 5 — Decision Logs và Reports (45 giây)
+
+Mở `/decision-logs`, kiểm tra ba yêu cầu vừa thực hiện, bản ghi mới nhất ở trên, giờ Việt Nam đến giây và trạng thái mô phỏng/từ chối đúng. Không cần F5.
+
+Mở `/reports`, chọn dataset **actions**, cùng khoảng thời gian và cùng bộ lọc với Decision Logs. Tổng số phải khớp; phân biệt mô phỏng, từ chối, thất bại và lịch sử chưa xác minh thực thi. Xuất PDF, kiểm tra giờ UTC+7, tiếng Việt và phân trang. Không dùng số hàng cố định từ ảnh cũ.
+
+Nói: “Nhật ký và báo cáo lấy cùng dữ liệu kiểm toán. Bản ghi lịch sử được giữ nguyên, mọi trạng thái mô phỏng đều có nhãn rõ.”
+
+## Khi gặp lỗi
+
+Dừng phần demo bị lỗi và ghi NOT VERIFIED. Kiểm tra `/api/health`, `/api/service-status`, `scripts\manage.ps1 check`, log của đúng thành phần. Chỉ restart thành phần đã xác định lỗi; không xóa container, volume, index hay sửa database để có kết quả đẹp. Không bật ACTIVE_ENFORCEMENT trong lộ trình này.

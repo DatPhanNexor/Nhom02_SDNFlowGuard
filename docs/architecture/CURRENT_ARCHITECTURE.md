@@ -76,3 +76,13 @@ flowchart TD
 | **Defense & Evidence** | `backend/defense/*.py` | Đánh giá chính sách phòng thủ DRY RUN và phân tích gói tin ICMP Bước 63 | Đạt chuẩn an toàn DRY RUN; cần hoàn thiện **Bước 64** (đối chiếu bằng chứng packet capture với topology ONOS) và kết nối với tầng Application/API |
 | **React Frontend** | `frontend/src/*` | Giao diện 7 trang: Dashboard, Traffic Overview, Anomaly Detection, Decision Logs, Manual Traffic Control, Reports, System Settings | Build thành công, đã cập nhật nhận diện SDNFlowGuard; cần đồng bộ URL API, sửa `activeClassName` của React Router v6, bỏ nút Logout giả và bổ sung trạng thái Dry Run / Verification / Evidence Correlation |
 
+---
+
+## 4. Ghi Chú Chồng Lấn Cấu Trúc Backend Hiện Hành (Preserved Layout)
+
+Theo nguyên tắc bảo toàn cấu trúc ổn định (`Rule 5`), bố cục 4 thư mục backend hiện tại được giữ nguyên không tái cấu trúc big-bang, với ranh giới trách nhiệm và điểm chồng lấn được ghi nhận rõ:
+
+- **`backend/app/` vs `backend/sdnflowguard/`:** `backend/app/` chứa các module Flask thực thi trực tiếp (`database.py`, `controller_actions.py`, `report.py`, `topology.py`, `flow_parser.py`, `query_elastic.py`, `chatbot.py`), trong khi `backend/sdnflowguard/` triển khai tầng Clean Architecture (`domain/policies/safety_gate.py`, `application/use_cases.py`, `infrastructure/persistence/sqlite_repository.py`, `interfaces/http/routes.py`, `security.py`). Cả hai dùng chung một schema SQLite thống nhất (`SDNFLOW_DB_PATH`, WAL, `schema_migrations` v2) và cùng đi qua `SafetyGate` + `require_operator_auth()`.
+- **`backend/collectors/` vs `backend/defense/`:** `collectors/` phụ trách vòng lặp thu thập telemetry ONOS -> ELK (`onos_port_elk_collector.py`, `sdn_reliable_alert_monitor.py`), còn `defense/` phụ trách đối soát bằng chứng pháp chứng Bước 63/64 (`source_ip_evidence_analyzer.py`, `onos_host_evidence_correlator.py`, `sdn_defense_policy.py`) và được gọi trực tiếp qua `backend/sdnflowguard/application/use_cases.py`.
+- **Hội tụ kiểm thử:** Toàn bộ 4 nhóm thư mục cùng được kiểm chứng qua `backend/tests/` (`contracts/`, `integration/`, `safety/`, `unit/`, `e2e/`).
+

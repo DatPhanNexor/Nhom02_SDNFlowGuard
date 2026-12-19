@@ -1,3 +1,5 @@
+> **Superseded by:** [FINAL_ENGINEERING_REPORT.md](../../.agent/docs/FINAL_ENGINEERING_REPORT.md)
+
 # SDNFlowGuard V21 — Báo cáo Kiểm toán Kỹ thuật Toàn diện & Nghiệm thu Hệ thống (Final Engineering Audit & Acceptance Report)
 
 **Học phần:** Chuyên đề - Hệ thống mạng và bảo mật  

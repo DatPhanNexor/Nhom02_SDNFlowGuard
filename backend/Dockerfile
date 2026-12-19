@@ -1,6 +1,6 @@
 # SDNFlowGuard Backend REST API Container
 # Multi-layered, secure, non-root Python 3.10 runtime
-FROM python:3.10-slim
+FROM python:3.10.10-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -10,6 +10,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SDNFLOW_DEFENSE_MODE=DRY_RUN
 
 WORKDIR /app
+
+# ReportLab requires an embedded Unicode font for Vietnamese PDF output.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends fonts-dejavu-core && \
+    rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies cleanly without caching wheels
 COPY requirements.txt /app/requirements.txt

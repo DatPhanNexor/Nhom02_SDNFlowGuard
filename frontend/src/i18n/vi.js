@@ -240,7 +240,7 @@ export const vi = {
       appId: 'Mã ứng dụng (App ID)',
       deviceId: 'Mã thiết bị (Device ID)',
       bytes: 'Tổng số byte',
-      duration: 'Thời gian tồn tại (ms)',
+      duration: 'Thời gian tồn tại (s)',
       lifetime: 'Thời gian sống (s)',
       packets: 'Số gói tin',
       state: 'Trạng thái',
@@ -463,7 +463,7 @@ export const vi = {
       securityEvents: 'Sự cố an ninh',
       defenseDecisions: 'Quyết định phòng thủ',
       simulatedActions: 'Hành động mô phỏng / Thực thi',
-      enforcementModeTag: 'Chế độ: DRY_RUN (Mô phỏng an toàn qua Safety Gate)',
+      enforcementModeTag: 'Chế độ phòng vệ hiện tại: {mode}',
     },
     filters: {
       severity: 'Mức độ rủi ro (Severity):',
@@ -584,6 +584,7 @@ export const vi = {
     oversizedError: '⚠️ Câu hỏi vượt quá giới hạn 1000 ký tự. Vui lòng rút ngắn câu hỏi.',
     emptyError: 'Vui lòng nhập câu hỏi để được trợ giúp.',
     networkError: 'Không thể kết nối đến SDNFlowGuard Assistant. Vui lòng kiểm tra trạng thái Backend.',
+    noResponse: 'Không nhận được phản hồi từ hệ thống.',
     operatorLabel: 'Quản trị viên',
     assistantLabel: 'SDNFlowGuard Engine',
     quickStarters: {

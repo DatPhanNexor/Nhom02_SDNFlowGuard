@@ -3,7 +3,9 @@ import axios from 'axios';
 import {
   API_BASE_URL,
   getApiHeaders,
+  getOperatorApiKey,
   isValidIpAddress,
+  setOperatorApiKey,
 } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
 import './SystemSettings.css';
@@ -18,6 +20,32 @@ function SystemSettings() {
   const [healthSummary, setHealthSummary] = useState(null);
   const [copiedJson, setCopiedJson] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [operatorKeyInput, setOperatorKeyInput] = useState('');
+  const [hasSessionKey, setHasSessionKey] = useState(() => Boolean(getOperatorApiKey()));
+
+  const handleSaveSessionKey = () => {
+    const trimmed = operatorKeyInput.trim();
+    if (!trimmed) return;
+    setOperatorApiKey(trimmed);
+    setOperatorKeyInput('');
+    setHasSessionKey(true);
+    setStatusMessage(
+      language === 'vi'
+        ? 'Đã lưu khóa xác thực phiên quản trị vào sessionStorage (không lưu trong mã nguồn hay đĩa).'
+        : 'Operator session API key stored in browser sessionStorage (never persisted in bundle or disk).'
+    );
+  };
+
+  const handleClearSessionKey = () => {
+    setOperatorApiKey('');
+    setOperatorKeyInput('');
+    setHasSessionKey(false);
+    setStatusMessage(
+      language === 'vi'
+        ? 'Đã xóa khóa phiên quản trị.'
+        : 'Operator session API key cleared.'
+    );
+  };
 
   useEffect(() => {
     axios
@@ -120,7 +148,9 @@ function SystemSettings() {
               statusMessage.toLowerCase().includes('lỗi') ||
               statusMessage.toLowerCase().includes('error') ||
               statusMessage.toLowerCase().includes('thất bại') ||
-              statusMessage.toLowerCase().includes('failed')
+              statusMessage.toLowerCase().includes('failed') ||
+              statusMessage.toLowerCase().includes('unauthorized') ||
+              statusMessage.toLowerCase().includes('forbidden')
                 ? 'error'
                 : 'success'
             }`}
@@ -228,6 +258,65 @@ function SystemSettings() {
             >
               {isSaving ? t('settings.saving') : t('settings.btnSave')}
             </button>
+          </div>
+        </div>
+
+        {/* 2b. Operator Session Authentication (Runtime sessionStorage only) */}
+        <div className="settings-group" data-testid="operator-auth-panel">
+          <h3>
+            {language === 'vi'
+              ? 'Xác thực phiên quản trị (X-SDNFlow-API-Key)'
+              : 'Operator Session Authentication (X-SDNFlow-API-Key)'}
+          </h3>
+          <p className="card-description">
+            {language === 'vi'
+              ? 'Mọi thao tác thay đổi cấu hình, xóa lịch sử SQLite hoặc thực thi luật ONOS yêu cầu khóa xác thực hợp lệ ở backend (fail-closed). Khóa chỉ lưu tạm trong sessionStorage của tab trình duyệt hiện tại.'
+              : 'All mutating actions (settings updates, SQLite history deletion, live ONOS enforcement) require a verified backend API key (fail-closed). Stored only in browser sessionStorage for the current tab.'}
+          </p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+            <input
+              type="password"
+              id="operator-session-api-key"
+              aria-label="Operator Session API Key"
+              autoComplete="off"
+              value={operatorKeyInput}
+              onChange={(e) => setOperatorKeyInput(e.target.value)}
+              placeholder={
+                language === 'vi'
+                  ? 'Nhập SDNFLOW_API_KEY cho phiên hiện tại...'
+                  : 'Enter SDNFLOW_API_KEY for current session...'
+              }
+              style={{ flex: '1 1 260px', padding: '8px 10px', borderRadius: 6, border: '1px solid var(--border-color)' }}
+            />
+            <button
+              type="button"
+              className="btn-save-settings"
+              onClick={handleSaveSessionKey}
+              disabled={!operatorKeyInput.trim()}
+            >
+              {language === 'vi' ? 'Kích hoạt khóa phiên' : 'Set Session Key'}
+            </button>
+            {hasSessionKey && (
+              <button
+                type="button"
+                className="btn-copy-json"
+                onClick={handleClearSessionKey}
+              >
+                {language === 'vi' ? 'Xóa khóa phiên' : 'Clear Session Key'}
+              </button>
+            )}
+            <span
+              data-testid="session-key-status"
+              style={{ fontSize: 12.5, fontWeight: 600, color: hasSessionKey ? '#059669' : '#64748b' }}
+            >
+              {hasSessionKey
+                ? language === 'vi'
+                  ? '● Khóa phiên đang hoạt động'
+                  : '● Session Key Active'
+                : language === 'vi'
+                  ? '○ Chưa đặt khóa phiên'
+                  : '○ No Session Key Set'}
+            </span>
           </div>
         </div>
 

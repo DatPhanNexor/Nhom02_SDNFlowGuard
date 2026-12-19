@@ -1,0 +1,4 @@
+{
+  "$comment": "Verified Antigravity MCP schema (mcpServers). Empty by default: zero secrets and zero unapproved external servers. Enable local stdio tools only after explicit approval.",
+  "mcpServers": {}
+}

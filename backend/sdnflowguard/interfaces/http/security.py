@@ -54,6 +54,26 @@ def check_api_key(headers: Any) -> tuple[bool, str | None]:
     return True, None
 
 
+def require_operator_auth(headers: Any) -> tuple[bool, int, str | None]:
+    """Fail-closed operator authentication for administrative state-changing endpoints.
+
+    Never fails open when SDNFLOW_API_KEY is absent: returns HTTP 403 when unconfigured,
+    HTTP 401 when missing/invalid, and HTTP 200 only on constant-time match.
+    """
+    settings = AppSettings.from_env()
+    configured_key = settings.api_key
+    if not configured_key:
+        return (
+            False,
+            403,
+            "Forbidden: operator authentication is not configured (set SDNFLOW_API_KEY); mutating endpoint fails closed.",
+        )
+    provided = _extract_provided_api_key(headers)
+    if not provided or not hmac.compare_digest(str(provided), str(configured_key)):
+        return False, 401, "Unauthorized: valid X-SDNFlow-API-Key header is required."
+    return True, 200, None
+
+
 def validate_ip_input(ip_val: Any, field_name: str = "ip") -> str:
     """Validate IPv4/IPv6 string or raise ValidationError."""
     if not isinstance(ip_val, str) or not ip_val.strip():

@@ -39,7 +39,7 @@ class TestReportDateFiltering(unittest.TestCase):
 
         with database.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("UPDATE events SET timestamp = '2025-01-13 01:24:13' WHERE source_ip = '10.0.0.11'")
+            cursor.execute("UPDATE events SET timestamp = '2025-01-13 01:24:13', provenance = 'HISTORICAL' WHERE source_ip = '10.0.0.11'")
             cursor.execute("UPDATE actions SET timestamp = '2025-01-13 02:46:59' WHERE source_ip = '10.0.0.11'")
             conn.commit()
 
@@ -84,6 +84,10 @@ class TestReportDateFiltering(unittest.TestCase):
         self.assertIsNone(sa)
         self.assertIsNone(ea)
 
+    def test_elasticsearch_nanosecond_timestamp_is_parsed_as_utc(self):
+        parsed = _parse_timestamp("2026-12-12T15:50:34.431835353Z")
+        self.assertEqual(parsed, datetime(2026, 12, 12, 22, 50, 34, 431835))
+
     def test_invalid_custom_date_range_raises_error(self):
         """Start date greater than end date must be rejected."""
         with self.assertRaises(ValueError) as ctx:
@@ -98,6 +102,7 @@ class TestReportDateFiltering(unittest.TestCase):
         self.assertEqual(report["kpi"]["defense_decisions"], 1)
         self.assertEqual(report["data"][0]["source_ip"], "10.0.0.11")
         self.assertEqual(report["data"][0]["severity"], "High")
+        self.assertEqual(report["data"][0]["provenance"], "HISTORICAL")
 
     def test_recent_window_excludes_historical_fixtures(self):
         """Current 30-day window does not leak older 2025 events."""
@@ -109,7 +114,7 @@ class TestReportDateFiltering(unittest.TestCase):
         # PDF generation should render A4 format with clean empty state
         pdf_bytes = self.gen.generate_pdf_report("anomalies", time_range="last_30d")
         self.assertTrue(pdf_bytes.startswith(b"%PDF-1.4"))
-        self.assertIn(b"/MediaBox [0 0 595 842]", pdf_bytes)  # A4
+        self.assertTrue(b"/MediaBox [0 0 595 842]" in pdf_bytes or b"/MediaBox [ 0 0 595 842 ]" in pdf_bytes)  # A4
         self.assertIn(b"NO AUDIT RECORDS", pdf_bytes)
         self.assertIn(b"%%EOF", pdf_bytes)
 
@@ -146,7 +151,7 @@ class TestReportDateFiltering(unittest.TestCase):
 
         pdf_bytes = self.gen.generate_pdf_report("actions", time_range="all")
         self.assertTrue(pdf_bytes.startswith(b"%PDF-1.4"))
-        self.assertIn(b"/MediaBox [0 0 595 842]", pdf_bytes)
+        self.assertTrue(b"/MediaBox [0 0 595 842]" in pdf_bytes or b"/MediaBox [ 0 0 595 842 ]" in pdf_bytes)
         self.assertTrue(b"/Count 2" in pdf_bytes or b"/Count 3" in pdf_bytes)
         self.assertIn(b"%%EOF", pdf_bytes)
 

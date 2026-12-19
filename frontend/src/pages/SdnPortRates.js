@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import axios from 'axios';
 import { API_BASE_URL } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
+import { formatVietnamTime } from '../services/api';
 
 function SdnPortRates({ refreshTrigger }) {
   const { language, t } = useLanguage();
@@ -49,7 +50,7 @@ function SdnPortRates({ refreshTrigger }) {
           rx: null,
           tx: null,
           status: 'no_devices',
-          updated: new Date().toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US', { hour12: false }),
+          updated: formatVietnamTime(new Date()),
           activeSwitches: 0,
           activePorts: 0,
           totalPackets: 0,
@@ -78,7 +79,7 @@ function SdnPortRates({ refreshTrigger }) {
         tx: totalTxBytes,
       };
 
-      if (previous.current && current.time > previous.current.time) {
+      if (previous.current && current.time > previous.current.time && current.rx >= previous.current.rx && current.tx >= previous.current.tx) {
         const deltaSeconds = current.time - previous.current.time;
         const deltaRxBytes = Math.max(0, current.rx - previous.current.rx);
         const deltaTxBytes = Math.max(0, current.tx - previous.current.tx);
@@ -92,7 +93,7 @@ function SdnPortRates({ refreshTrigger }) {
           rx: calculatedRx,
           tx: calculatedTx,
           status: 'active',
-          updated: new Date().toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US', { hour12: false }),
+          updated: formatVietnamTime(new Date()),
           activeSwitches,
           activePorts,
           totalPackets,
@@ -103,7 +104,7 @@ function SdnPortRates({ refreshTrigger }) {
           rx: null,
           tx: null,
           status: 'sampling',
-          updated: new Date().toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US', { hour12: false }),
+          updated: formatVietnamTime(new Date()),
           activeSwitches,
           activePorts,
           totalPackets,
@@ -129,7 +130,7 @@ function SdnPortRates({ refreshTrigger }) {
         setIsRefreshing(false);
       }
     }
-  }, [language]);
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;

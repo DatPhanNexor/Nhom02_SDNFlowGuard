@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { useLanguage } from '../i18n/LanguageContext';
+import { API_BASE_URL } from '../config/apiConfig';
+import { formatVietnamTime, startPolling } from '../services/api';
 
-const API_URL = (
-  process.env.REACT_APP_API_URL || 'http://127.0.0.1:5000/api'
-).replace(/\/$/, '');
+const API_URL = `${API_BASE_URL}/api`;
 
 function OnosLiveFlows() {
   const { language, t } = useLanguage();
@@ -33,7 +33,7 @@ function OnosLiveFlows() {
         );
 
         setStatus('online');
-        setUpdatedAt(new Date().toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US'));
+        setUpdatedAt(formatVietnamTime(new Date()));
       } catch (error) {
         if (!mounted) return;
 
@@ -43,13 +43,11 @@ function OnosLiveFlows() {
       }
     };
 
-    loadFlows();
-
-    const interval = setInterval(loadFlows, 5000);
+    const stop = startPolling(loadFlows, 5000);
 
     return () => {
       mounted = false;
-      clearInterval(interval);
+      stop();
     };
   }, [language]);
 

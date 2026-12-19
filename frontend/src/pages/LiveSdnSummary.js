@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef, useCallback } from 'react';
 import axios from 'axios';
 import { API_BASE_URL } from '../config/apiConfig';
 import { useLanguage } from '../i18n/LanguageContext';
+import { formatVietnamTime } from '../services/api';
 
 function LiveSdnSummary({ refreshTrigger }) {
   const { language, t } = useLanguage();
@@ -55,7 +56,8 @@ function LiveSdnSummary({ refreshTrigger }) {
         activeSwitches = devices.filter(
           (d) => d.available !== false && (d.type === 'SWITCH' || !d.type)
         ).length;
-        hostsCount = hosts.length;
+        const activeIds = new Set(devices.filter((d) => d.available === true).map((d) => d.id));
+        hostsCount = hosts.filter((h) => (h.locations || []).some((l) => activeIds.has(l.elementId))).length;
       }
 
       if (flowsOk) {
@@ -71,7 +73,7 @@ function LiveSdnSummary({ refreshTrigger }) {
         alertsCount = Number(alertsRes.value.data?.total ?? alertsRes.value.data?.count ?? 0);
       }
 
-      setOnosState(topoOk || flowsOk ? 'online' : 'offline');
+      setOnosState(topoOk && flowsOk ? 'online' : 'offline');
       setElkState(alertsOk ? 'online' : 'offline');
       setStats({
         switches: activeSwitches,
@@ -83,9 +85,7 @@ function LiveSdnSummary({ refreshTrigger }) {
       });
 
       setUpdated(
-        new Date().toLocaleTimeString(language === 'vi' ? 'vi-VN' : 'en-US', {
-          hour12: false,
-        })
+        formatVietnamTime(new Date())
       );
     } catch (error) {
       if (!isMountedRef.current) return;
@@ -95,7 +95,7 @@ function LiveSdnSummary({ refreshTrigger }) {
     } finally {
       isFetchingRef.current = false;
     }
-  }, [language]);
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
